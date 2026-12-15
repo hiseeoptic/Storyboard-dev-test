@@ -60,6 +60,7 @@ import { ledgerPropNames, normalizeBreakdownBlueprints } from "@/lib/continuity/
 import { labelFamilyDramaPosts, normalizeFamilyDrama, withLibraryFamilyLesson } from "@/lib/family/family-drama";
 import { labelOfficeDramaPosts, normalizeOfficeDrama, withLibraryOfficeLesson } from "@/lib/workplace/office-drama";
 import { labelQuoteStoryPosts, normalizeQuoteStory, withLibraryQuote } from "@/lib/quotes/quote-story";
+import { labelProductStoryPosts, normalizeProductStory } from "@/lib/product-story/product-story";
 import {
   LONG_FIRST_PART,
   longVideoFindings,
@@ -1982,6 +1983,7 @@ function normalizeRepairCandidate(
   if (input.family_drama) labelFamilyDramaPosts(breakdown.social_posts);
   if (input.office_drama) labelOfficeDramaPosts(breakdown.social_posts);
   if (input.quote_story) labelQuoteStoryPosts(breakdown.social_posts);
+  if (input.product_story) labelProductStoryPosts(breakdown.social_posts, input.product_story);
   enforceCuteKidsVoices(input, breakdown);
   bindOnScreenSpeakersToCameraBeats(breakdown);
   enforceSingleDialogueClock(breakdown);
@@ -2425,6 +2427,8 @@ function normalizePlanInput(input: StoryboardGenerationInput): StoryboardGenerat
   if (input.office_drama) input = { ...input, office_drama: normalizeOfficeDrama(withLibraryOfficeLesson(input.office_drama)) };
   // "Lời xưa – Chuyện nay": the config is clamped; a picked saying always comes from the library (its source and wording).
   if (input.quote_story) input = { ...input, quote_story: normalizeQuoteStory(withLibraryQuote(input.quote_story)) };
+  // "Câu chuyện sản phẩm": the config is clamped (approved facts, angle, template, 2–8 clips).
+  if (input.product_story) input = { ...input, product_story: normalizeProductStory(input.product_story) };
   const shootPresence = resolveInputProductShoot(input)?.presence;
   if (shootPresence === "product_only" || shootPresence === "hands_only") {
     const narrate = input.voice_over_enabled === true || input.character_dialogue_enabled !== false;
@@ -2732,6 +2736,7 @@ async function runPlanBuild(
   if (input.family_drama) labelFamilyDramaPosts(breakdown.social_posts);
   if (input.office_drama) labelOfficeDramaPosts(breakdown.social_posts);
   if (input.quote_story) labelQuoteStoryPosts(breakdown.social_posts);
+  if (input.product_story) labelProductStoryPosts(breakdown.social_posts, input.product_story);
   softStep("Giọng bé cưng", warnings, () => enforceCuteKidsVoices(input, breakdown));
   softStep("Chế độ quay sản phẩm", warnings, () => {
     for (const note of enforceProductShootContract(resolveInputProductShoot(input), breakdown)) warnings.push(note);

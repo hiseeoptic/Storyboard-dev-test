@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
 
 type Lang = "vi" | "en";
 
-export type VideoKind = "kids" | "family" | "office" | "quote" | "ad" | "free";
+export type VideoKind = "kids" | "family" | "office" | "quote" | "ad" | "product" | "free";
 
 export const VIDEO_KINDS: Array<{
   id: VideoKind;
@@ -49,6 +49,10 @@ export const VIDEO_KINDS: Array<{
     desc_vi: "TVC, affiliate, demo sản phẩm: chỉ sản phẩm, chỉ tay, hoặc có người diễn.",
     desc_en: "TVC, affiliate and demo ads.",
     example_vi: "VD: Nồi chiên không dầu cho mẹ bỉm", tone: "border-emerald-400/60 bg-emerald-500/[0.06] hover:border-emerald-500" },
+  { id: "product", emoji: "🛒", vi: "Câu chuyện sản phẩm (affiliate)", en: "Product story (affiliate)",
+    desc_vi: "Tải ảnh sản phẩm bất kỳ → AI đọc công dụng → kể chuyện nỗi đau → giải pháp → kết quả, kèm chuỗi 5 video và khung hướng dẫn trên ảnh thật.",
+    desc_en: "Any product photo → AI reads its uses → pain → solution → result stories, a 5-video series and a photo guide.",
+    example_vi: "VD: Camera 4G – con đi làm xa, mẹ ở quê một mình", tone: "border-orange-400/60 bg-orange-500/[0.06] hover:border-orange-500" },
   { id: "free", emoji: "✍️", vi: "Tự viết ý tưởng", en: "Your own idea",
     desc_vi: "Gõ ý tưởng hoặc chụp trang sách → phòng biên kịch AI viết kịch bản cùng bạn.",
     desc_en: "Type an idea or photograph book pages → the AI writers' room.",

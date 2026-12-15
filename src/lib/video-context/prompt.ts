@@ -30,6 +30,7 @@ CORE RULES:
 - setting_request is the user's explicit set direction. A "USER SET REQUEST" names where the story takes place — keep that place (a named real street, district, landmark or city keeps its real, recognisable architecture and details) unless the approved script places a scene elsewhere. A "SET STYLE" decides the architecture, furniture, materials, palette, set dressing and practical lights of every location without an uploaded photo.
 - cute_kids_reel (when present) is a wholesome family reel starring a young child: the place is a real lived-in Vietnamese home or everyday place, the reality mode is documentary when filming is the parent's smartphone, and child safety comes first (no danger, no undressing, no make-up on the child).
 - quote_story (when present) is a short modern Vietnamese everyday story built around one timeless saying (spoken verbatim with its source): a real contemporary place, ordinary people (never a likeness of the historical author), realistic acting, at most three locations, no text rendered on screen; the reality mode is cinematic realism (documentary when filming is a smartphone).
+- product_story (when present) is an honest affiliate story for ONE real product (pain → solution → observable result): real Vietnamese everyday places where the product is really used, the product geometry locked to the uploaded product photos, ordinary people (or hands only), no invented claims, no text rendered on screen; the reality mode is documentary when filming is a smartphone, otherwise clean commercial realism.
 - office_drama (when present) is an educational workplace-culture drama for managers and employees: a real contemporary Vietnamese workplace of the given type, generic signage (no real company or brand), realistic acting, at most three locations reused across the story, no violence; the reality mode is cinematic realism (documentary when filming is a smartphone).
 - family_drama (when present) is an educational family drama for adults (couples / mother-in-law & daughter-in-law / sister-in-law): a real lived-in Vietnamese home, contemporary era, realistic acting, at most three locations reused across the story, no violence; the reality mode is cinematic realism (documentary when filming is a smartphone).
 - ${PRODUCTION_DESIGN_DOCTRINE} Write that design into layers.environment (setting, scenery/materials, light motivation) for every location without an uploaded photo, and record it as a production-design decision.
@@ -70,6 +71,9 @@ export function buildContextAnalysisUserPrompt(input: StoryboardGenerationInput)
       : null,
     quote_story: input.quote_story
       ? { region: input.quote_story.quote?.region ?? null, clips: input.quote_story.shots, filming: input.quote_story.filming === "phone" ? "handheld smartphone look" : "intimate cinematic story", dialect: input.quote_story.dialect, tone: input.quote_story.tone }
+      : null,
+    product_story: input.product_story
+      ? { product: input.product_story.product?.name ?? null, episode: input.product_story.episode, template: input.product_story.template, presence: input.product_story.presence, clips: input.product_story.shots, filming: input.product_story.filming === "phone" ? "creator smartphone look" : "clean commercial realism", dialect: input.product_story.dialect }
       : null,
     tone: input.tone ?? null,
     speech_mode: speechMode,

@@ -67,6 +67,17 @@ import { officeDramaCast, officeDramaRoomSeed, officeDramaStoryIdea, AUDIENCE_LA
 import { QuoteStoryCard } from "./quote-story-card";
 import { AdvancedOptions, ClassicUiBanner, VideoKindBar, VideoKindLauncher, useSimpleUi, type VideoKind } from "./simple-launcher";
 import { quoteRoomSeed, quoteStoryCast, quoteStoryIdea, type QuoteStoryConfig } from "@/lib/quotes/quote-story";
+import { ProductStoryCard } from "./product-story-card";
+import {
+  EPISODE_BY_KIND as PRODUCT_STORY_EPISODES,
+  PLATFORM_BY_ID as PRODUCT_STORY_PLATFORMS,
+  episodeSubtype as productStorySubtype,
+  productStoryCast,
+  productStoryIdea,
+  productStoryRoomSeed,
+  spokenCta as productStoryCta,
+  type ProductStoryConfig,
+} from "@/lib/product-story/product-story";
 import { LocationPresetPanel, roomImages } from "./location-presets";
 import {
   emptyLibrary,
@@ -1690,6 +1701,8 @@ function ProjectWorkspace() {
   const [officeDrama, setOfficeDrama] = useState<OfficeDramaConfig | null>(null);
   // "Lời xưa – Chuyện nay": one timeless saying told as a short modern story, 4–12 clips.
   const [quoteStory, setQuoteStory] = useState<QuoteStoryConfig | null>(null);
+  // "Câu chuyện sản phẩm": an honest affiliate story for one product (pain → solution → result), 2–8 clips.
+  const [productStory, setProductStory] = useState<ProductStoryConfig | null>(null);
   const [roomSeed, setRoomSeed] = useState<{ key: number; idea: string } | null>(null);
   const [autoGenerate, setAutoGenerate] = useState(false);
   const [voiceOverEnabled, setVoiceOverEnabled] = useState(false);
@@ -1725,6 +1738,10 @@ function ProjectWorkspace() {
   const ui = useSimpleUi();
   const simpleUi = ui.simple;
   const videoKind = ui.kind;
+  // Simple layout: leaving the product-story mode turns its contract off, so a plain ad never inherits it.
+  useEffect(() => {
+    if (simpleUi && videoKind && videoKind !== "product") setProductStory(null);
+  }, [simpleUi, videoKind]);
   const activeGenreProfile = genreProductionProfile(genre as Genre);
   const filteredToneOptions = TONE_OPTIONS[lang].filter((option) =>
     activeGenreProfile.allowed_dialogue_styles.includes(
@@ -2609,6 +2626,7 @@ function ProjectWorkspace() {
       family_drama: familyDrama ?? undefined,
       office_drama: officeDrama ?? undefined,
       quote_story: quoteStory ?? undefined,
+      product_story: productStory && isAdGenre ? productStory : undefined,
       product_shoot: productShootActive
         ? {
             presence: productPresence,
@@ -5166,6 +5184,65 @@ function ProjectWorkspace() {
     setRoomSeed((prev) => ({ key: (prev?.key ?? 0) + 1, idea: quoteRoomSeed(config) }));
     setShowWritersRoom(true);
   };
+  // "Câu chuyện sản phẩm" card → the form: an advertising video with the
+  // episode's sub-type, the real product photos as the product reference
+  // (natural placement — the link only goes in the post), the cast locked
+  // from text (or hands only), 2–8 clips, the platform's aspect ratio.
+  const applyProductStory = (config: ProductStoryConfig, photos: UploadedImage[]) => {
+    changeGenre("advertising");
+    if (isStylizedCharacterRepresentation(characterRepresentation)) setCharacterRepresentation("auto");
+    const hands = config.presence === "hands";
+    setContentSubtype(productStorySubtype(config.episode));
+    setProductPresence(hands ? "hands_only" : "with_characters");
+    setProductCategory(config.product.category);
+    setProductShotStyle("auto");
+    setProducts([{
+      name: config.product.name,
+      description: config.product.oneLine || config.product.uses.slice(0, 3).join("; "),
+      images: photos.slice(0, 4),
+      kind: "product",
+      placement: "natural",
+    }]);
+    setProductName(config.product.name);
+    setSellingPoints(config.product.uses.slice(0, 5).join("; "));
+    setCallToAction(productStoryCta(config));
+    if (config.angle) {
+      setTargetAudience(config.angle.audience);
+      setKeyMessage(`${config.angle.pain} → ${config.angle.result}`);
+    }
+    setStoryIdea(productStoryIdea(config));
+    setScriptTreatment("polish");
+    setCharacters(productStoryCast(config).map((member) => ({
+      name: member.name,
+      role: member.label,
+      appearance: member.appearance,
+      bodyType: "standard" as const,
+      isChild: member.isChild,
+      images: [],
+      makeup: "auto" as const,
+    })));
+    setSegmentCount(config.shots);
+    const productCamera: DirectingProfileId[] = config.filming === "phone" ? ["creator_ugc"] : ["product_commercial", "premium_commercial"];
+    setDirectingProfiles(productCamera);
+    setDirectingProfile(productCamera[0]!);
+    setCharacterDialogueEnabled(!hands && config.voice !== "narrator");
+    setVoiceOverEnabled(hands || config.voice !== "dialogue");
+    setAspectRatio(PRODUCT_STORY_PLATFORMS[config.platform]?.aspect ?? "9:16");
+    setProductStory(config);
+    setQuoteStory(null);
+    setOfficeDrama(null);
+    setFamilyDrama(null);
+    setCuteKids(null);
+  };
+  const buildProductStory = (config: ProductStoryConfig, photos: UploadedImage[]) => {
+    applyProductStory(config, photos);
+    setAutoGenerate(true);
+  };
+  const openProductStoryRoom = (config: ProductStoryConfig, photos: UploadedImage[]) => {
+    applyProductStory(config, photos);
+    setRoomSeed((prev) => ({ key: (prev?.key ?? 0) + 1, idea: productStoryRoomSeed(config) }));
+    setShowWritersRoom(true);
+  };
   const buildCuteKids = (config: CuteKidsConfig, kidPhoto: UploadedImage[]) => {
     applyCuteKids(config, kidPhoto);
     setAutoGenerate(true);
@@ -5425,6 +5502,7 @@ function ProjectWorkspace() {
               {showKind("family") && <FamilyDramaCard lang={lang} onBuild={buildFamilyDrama} onOpenRoom={openFamilyDramaRoom} compact={simpleUi} />}
               {showKind("office") && <OfficeDramaCard lang={lang} onBuild={buildOfficeDrama} onOpenRoom={openOfficeDramaRoom} compact={simpleUi} />}
               {showKind("quote") && <QuoteStoryCard lang={lang} onBuild={buildQuoteStory} onOpenRoom={openQuoteStoryRoom} compact={simpleUi} />}
+              {showKind("product") && <ProductStoryCard lang={lang} onBuild={buildProductStory} onOpenRoom={openProductStoryRoom} compact={simpleUi} />}
               {(!simpleUi || (videoKind === "free" && topicCats.length > 0)) && (
               <div className="space-y-2 rounded-lg border border-dashed border-primary/40 bg-primary/[0.03] p-3">
                 <div className="flex items-center gap-2 text-sm font-medium text-primary">
@@ -5491,6 +5569,18 @@ function ProjectWorkspace() {
               {(!simpleUi || videoKind === "ad" || videoKind === "free") && (<>
               <div className="space-y-2">
                 <label className="text-sm font-medium">{L("storyIdea")}</label>
+                {productStory && isAdGenre && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-orange-400/50 bg-orange-500/[0.06] px-3 py-1.5 text-xs">
+                    <span>
+                      🛒 {lang === "vi"
+                        ? `Chế độ Câu chuyện sản phẩm: ${productStory.product.name} · ${PRODUCT_STORY_EPISODES[productStory.episode]?.vi ?? ""}${productStory.angle ? ` · ${productStory.angle.title}` : ""} · ${productStory.shots} shot (${productStory.shots * 10} giây) — chỉ nói công dụng đã duyệt, không chữ trên hình, link chỉ trong bài đăng, nhãn AI khi đăng.`
+                        : `Product story mode: ${productStory.product.name}, ${productStory.shots} clips.`}
+                    </span>
+                    <Button size="sm" variant="ghost" onClick={() => setProductStory(null)}>
+                      {lang === "vi" ? "Tắt" : "Off"}
+                    </Button>
+                  </div>
+                )}
                 {quoteStory && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-violet-400/50 bg-violet-500/[0.06] px-3 py-1.5 text-xs">
                     <span>

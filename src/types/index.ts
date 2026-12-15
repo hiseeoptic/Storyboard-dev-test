@@ -307,6 +307,8 @@ export interface StoryboardGenerationInput {
   office_drama?: import("@/lib/workplace/office-drama").OfficeDramaConfig;
   /** "Lời xưa – Chuyện nay": one timeless saying told as a short modern story, 4–12 clips. */
   quote_story?: import("@/lib/quotes/quote-story").QuoteStoryConfig;
+  /** "Câu chuyện sản phẩm": one real product told as an honest pain → solution → result affiliate story (2–8 clips). */
+  product_story?: import("@/lib/product-story/product-story").ProductStoryConfig;
   /** Internal: the whole clip count of a long video written in parts (set by the server for part 1). */
   long_video_total?: number;
   affiliate_video_style?: import("@/lib/product-ir").AffiliateVideoStyle;
