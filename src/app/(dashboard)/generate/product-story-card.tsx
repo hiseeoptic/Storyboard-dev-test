@@ -14,7 +14,7 @@
 // The link only goes in the post caption; the video never shows text.
 // ============================================================
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Loader2, PenLine, ScanSearch, Zap } from "lucide-react";
+import { CheckCircle2, Link2, Loader2, PenLine, ScanSearch, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -22,6 +22,7 @@ import { Select } from "@/components/ui/select";
 import { ImageUploader, type UploadedImage } from "@/components/ui/image-uploader";
 import { cn } from "@/lib/utils";
 import { analyzeProductStory } from "@/actions/product-story";
+import { productLinkCapabilities, readProductLink, type ProductLinkResult } from "@/actions/product-link";
 import { PRODUCT_CATEGORIES, detectProductCategory, isProductCategoryId } from "@/lib/product-shoot/catalog";
 import {
   EPISODE_BY_KIND,
@@ -220,6 +221,10 @@ export function ProductStoryCard(props: {
   const [faqText, setFaqText] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState("");
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [linkError, setLinkError] = useState("");
+  const [linkInfo, setLinkInfo] = useState<(Omit<ProductLinkResult, "images"> & { added: number; found: number }) | null>(null);
+  const [shopeeApi, setShopeeApi] = useState<boolean | null>(null);
   const [libQuery, setLibQuery] = useState("");
   const [showLib, setShowLib] = useState(false);
   const [custom, setCustom] = useState({ title: "", audience: "", pain: "", solution: "", result: "" });
@@ -238,6 +243,7 @@ export function ProductStoryCard(props: {
     setFaqText(saved.config ? faqToText(saved.config.product.faq) : "");
     setImagesState(loadImages());
     setDone(loadDone());
+    productLinkCapabilities().then((c) => setShopeeApi(c.shopeeApi)).catch(() => setShopeeApi(null));
     setLoaded(true);
   }, []);
 
@@ -293,6 +299,51 @@ export function ProductStoryCard(props: {
         ...config.product.claims, ...config.product.uses,
       ], { ...config, link: "" })
     : [];
+
+  // A pasted message ("Mua ở đây: https://…") keeps only the link itself.
+  const tidyLink = () => {
+    const found = link.match(/https?:\/\/[^\s"'<>]+/i)?.[0];
+    if (found && found !== link.trim()) setLink(found);
+  };
+
+  // "Dán link → app tự lấy tên, ảnh, mô tả" (Shopee via the official API when the keys are set).
+  const fetchFromLink = async () => {
+    if (!link.trim() || linkBusy) return;
+    tidyLink();
+    setLinkBusy(true);
+    setLinkError("");
+    setLinkInfo(null);
+    try {
+      const res = await readProductLink(link.trim());
+      if (!res.success) {
+        setLinkError(res.error);
+        return;
+      }
+      const d = res.data;
+      const have = new Set(images.map((i) => i.base64));
+      const fresh = d.images.filter((i) => !have.has(i.base64));
+      const stamp = Date.now().toString(36);
+      const added: UploadedImage[] = fresh.slice(0, Math.max(0, 6 - images.length)).map((img, i) => ({
+        id: `link-${stamp}-${i}`,
+        base64: img.base64,
+        fileName: `anh-tu-link-${i + 1}.jpg`,
+        preview: `data:image/jpeg;base64,${img.base64}`,
+      }));
+      if (added.length) setImages([...images, ...added]);
+      if (!name.trim() && d.title) {
+        setName(d.title);
+        if (config) updateFacts({ name: d.title });
+      }
+      const about = [d.description, d.brand ? `Thương hiệu: ${d.brand}` : "", d.shopName ? `Shop: ${d.shopName}` : ""].filter(Boolean).join("\n");
+      if (!seller.description.trim() && about) setSeller({ ...seller, description: about.slice(0, 3000) });
+      const { images: _found, ...rest } = d;
+      setLinkInfo({ ...rest, added: added.length, found: d.images.length });
+    } catch (err) {
+      setLinkError(err instanceof Error ? err.message : vi ? "Không đọc được link." : "Could not read the link.");
+    } finally {
+      setLinkBusy(false);
+    }
+  };
 
   const runAnalysis = async () => {
     if (!images.length) {
@@ -453,17 +504,66 @@ export function ProductStoryCard(props: {
             <StepTitle n="①" hint={vi ? "2–6 ảnh rõ: toàn thân sản phẩm, mặt trước/sau, các khe, cổng, nút, hộp. Ảnh càng rõ, AI đọc càng đúng." : "2–6 clear photos."}>
               {vi ? "Sản phẩm" : "Product"}
             </StepTitle>
-            <ImageUploader images={images} onChange={setImages} maxImages={6} label={vi ? "Ảnh sản phẩm" : "Product photos"} hint={vi ? "Kéo thả hoặc bấm để chọn ảnh" : "Drop or click"} />
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="space-y-1 text-xs">
-                <span className="font-medium">{vi ? "Tên sản phẩm" : "Product name"}</span>
-                <Input className="h-8 text-xs" value={name} onChange={(e) => { setName(e.target.value); if (config) updateFacts({ name: e.target.value }); }} placeholder={vi ? "VD: Camera 4G năng lượng mặt trời" : "Product name"} />
+            <div className="space-y-1.5 rounded-md border border-orange-400/40 bg-background/60 p-2">
+              <label className="block text-xs font-medium">
+                🔗 {vi ? "Link sản phẩm / link affiliate — dán vào rồi bấm \"Lấy từ link\", app tự lấy tên, ảnh, mô tả" : "Product / affiliate link — paste and fetch"}
               </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium">{vi ? "Link affiliate (chỉ đưa vào bài đăng)" : "Affiliate link (post only)"}</span>
-                <Input className={cn("h-8 text-xs", !linkOk && "border-destructive")} value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://…" />
-              </label>
+              <div className="flex gap-2">
+                <Input
+                  className={cn("h-9 text-xs", !linkOk && "border-destructive")}
+                  value={link}
+                  onChange={(e) => setLink(e.target.value)}
+                  onBlur={tidyLink}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void fetchFromLink(); } }}
+                  placeholder="https://s.shopee.vn/… · https://shop-cua-ban.vn/products/…"
+                />
+                <Button size="sm" className="h-9 shrink-0" onClick={fetchFromLink} disabled={!link.trim() || linkBusy}>
+                  {linkBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
+                  {linkBusy ? (vi ? "Đang lấy…" : "Fetching…") : (vi ? "Lấy từ link" : "Fetch")}
+                </Button>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {vi
+                  ? `Link chỉ đưa vào bài đăng, video không đọc link. ${shopeeApi ? "✅ Link Shopee được đọc bằng API Shopee Affiliate chính thức." : "Trang shop riêng (web của hãng, Shopify, Haravan…) thường đọc được; Shopee, TikTok Shop, Lazada hay chặn — khi đó hãy tải ảnh lên bên dưới."}${shopeeApi === false ? " (Chưa cài khóa API Shopee Affiliate trên máy chủ.)" : ""}`
+                  : "The link only goes in the post."}
+              </p>
+              {linkError && <p className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-[11px] text-destructive">{linkError}</p>}
+              {linkInfo && (
+                <div className="space-y-1 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-2 text-[11px]">
+                  <p>
+                    <b>{linkInfo.source === "shopee_api" ? (vi ? "✅ Đọc bằng API Shopee Affiliate" : "Read via Shopee API") : (vi ? "✅ Đọc từ trang sản phẩm" : "Read from the page")}</b>
+                    {linkInfo.title ? ` — ${linkInfo.title}` : ""}
+                  </p>
+                  <p>
+                    {vi
+                      ? linkInfo.added
+                        ? `Đã thêm ${linkInfo.added} ảnh${linkInfo.found > linkInfo.added ? ` (tìm thấy ${linkInfo.found}, tối đa 6 ảnh)` : ""} — xóa ảnh không đúng bằng dấu × trên ảnh.`
+                        : linkInfo.found
+                          ? "Ảnh trên trang đã có sẵn ở dưới (hoặc đã đủ 6 ảnh)."
+                          : "Chưa lấy được ảnh nào — hãy tải ảnh sản phẩm lên ở dưới."
+                      : `Added ${linkInfo.added} photos.`}
+                    {linkInfo.shopName ? ` ${vi ? "Shop" : "Shop"}: ${linkInfo.shopName}.` : ""}
+                    {linkInfo.price ? ` ${vi ? "Giá trên trang" : "Price"}: ${linkInfo.price} ${vi ? "(chỉ để bạn tham khảo — video không tự nói giá)" : ""}.` : ""}
+                    {linkInfo.commissionRate ? ` ${vi ? "Hoa hồng tối đa" : "Commission"}: ${linkInfo.commissionRate}.` : ""}
+                  </p>
+                  {linkInfo.notes.map((n) => <p key={n} className="text-amber-700 dark:text-amber-300">• {n}</p>)}
+                  {linkInfo.affiliateLink && linkInfo.affiliateLink !== link.trim() && (
+                    <p className="flex flex-wrap items-center gap-2">
+                      <span>{vi ? "Link affiliate Shopee tạo cho bạn:" : "Your Shopee affiliate link:"} <code className="rounded bg-muted px-1">{linkInfo.affiliateLink}</code></span>
+                      <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => setLink(linkInfo.affiliateLink)}>
+                        {vi ? "Dùng link này" : "Use it"}
+                      </Button>
+                    </p>
+                  )}
+                  <p className="text-muted-foreground">{vi ? "Tiếp theo: kiểm tra ảnh, rồi bấm \"AI đọc sản phẩm\"." : "Next: check the photos, then run the AI reading."}</p>
+                </div>
+              )}
             </div>
+            <ImageUploader images={images} onChange={setImages} maxImages={6} label={vi ? "Ảnh sản phẩm" : "Product photos"} hint={vi ? "Kéo thả hoặc bấm để chọn ảnh (hoặc lấy từ link ở trên)" : "Drop or click"} />
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium">{vi ? "Tên sản phẩm" : "Product name"}</span>
+              <Input className="h-8 text-xs" value={name} onChange={(e) => { setName(e.target.value); if (config) updateFacts({ name: e.target.value }); }} placeholder={vi ? "VD: Camera 4G năng lượng mặt trời" : "Product name"} />
+            </label>
             <details className="rounded-md border bg-background/60 px-2 py-1.5 text-xs">
               <summary className="cursor-pointer font-medium">{vi ? "Thông tin người bán (không bắt buộc — giúp AI đọc đúng hơn)" : "Seller info (optional)"}</summary>
               <div className="mt-2 grid gap-2 sm:grid-cols-2">
