@@ -139,7 +139,7 @@
       }
     } catch (e) {}
     let _diagBody = null;
-    try { if (AGENT_STREAM_RE.test(_url)) _diagBody = diagReadBody(input, init); } catch (e) {}
+    try { if (AGENT_STREAM_RE.test(_url) || AGENT_CHANNEL_RE.test(_url)) _diagBody = diagReadBody(input, init); } catch (e) {}
     const p = origFetch.apply(this, arguments);
     if (AGENT_STREAM_RE.test(_url)) {
       const t0 = Date.now();
@@ -149,6 +149,27 @@
           try { agentOnStream(t); } catch (e) {}
           diagStream({ url: _url, status: r.status, ok: r.ok, ms: Date.now() - t0, body: _diagBody, text: t });
         })).catch((e) => diagStream({ url: _url, status: 0, ok: false, ms: Date.now() - t0, body: _diagBody, text: '', error: String((e && e.message) || e) }));
+      } catch (e) {}
+    }
+    if (AGENT_CHANNEL_RE.test(_url)) {
+      try {
+        const st = agentChannelState(_url, _diagBody);
+        if (_diagBody) _diagBody.then((b) => agentChannelMaybeTurnStart(b && b.text)).catch(() => {});
+        p.then((r) => {
+          st.status = r.status;
+          const rr = r.clone();
+          if (!rr.body || typeof rr.body.getReader !== 'function') {
+            return rr.text().then((t) => agentChannelFeed(st, t, true));
+          }
+          const reader = rr.body.getReader();
+          const dec = new TextDecoder();
+          const pump = () => reader.read().then(({ done, value }) => {
+            if (done) { agentChannelFeed(st, dec.decode(), true); return; }
+            agentChannelFeed(st, dec.decode(value, { stream: true }), false);
+            return pump();
+          });
+          return pump();
+        }).catch((e) => diagStream({ url: _url, status: 0, ok: false, ms: Date.now() - st.t0, body: _diagBody, text: '', error: String((e && e.message) || e) }));
       } catch (e) {}
     }
     if (_trace || _kind) {
@@ -185,6 +206,26 @@
           diagStream({ url: String(xhr.__afU || ''), status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, ms: Date.now() - t0, body: bodyP, text: respText() });
         });
         this.addEventListener('error', () => diagStream({ url: String(xhr.__afU || ''), status: 0, ok: false, ms: Date.now() - t0, body: bodyP, text: '', error: 'network error' }));
+      }
+      if (AGENT_CHANNEL_RE.test(String(this.__afU || ''))) {
+        const xhr = this;
+        let bodyP = null;
+        try { bodyP = diagReadBody(null, { body }); } catch (e) {}
+        if (bodyP) bodyP.then((b) => agentChannelMaybeTurnStart(b && b.text)).catch(() => {});
+        const st = agentChannelState(xhr.__afU, bodyP);
+        let seen = 0;
+        const pull = (done) => {
+          let t = '';
+          try { t = typeof xhr.responseText === 'string' ? xhr.responseText : ''; } catch (e) { t = ''; }
+          st.status = xhr.status;
+          const chunk = t.length > seen ? t.slice(seen) : '';
+          seen = Math.max(seen, t.length);
+          agentChannelFeed(st, chunk, done);
+        };
+        this.addEventListener('progress', () => pull(false));
+        this.addEventListener('readystatechange', () => { if (xhr.readyState === 3) pull(false); });
+        this.addEventListener('load', () => pull(true));
+        this.addEventListener('error', () => diagStream({ url: String(xhr.__afU || ''), status: 0, ok: false, ms: Date.now() - st.t0, body: bodyP, text: '', error: 'network error' }));
       }
       if (interesting(this.__afU)) grabAuth(this.__afH || {});
       const trace = shouldTraceRequest(this.__afU, this.__afM || 'GET');
@@ -649,6 +690,98 @@
   // placeholder_frontend_id — poll placeholder sẽ "Media not found").
   // ============================================================
   const AGENT_STREAM_RE = /FlowCreationAgentService\/StreamChat/;
+  // v1.8.21 — Giao diện Flow mới (từ ~11/2026, rộng rãi từ 15/12/2026) chat với Agent qua
+  //   Google WebChannel: …/v1/flowCreationAgent/streamCreationAgentChat/channel. Kênh mở
+  //   LIÊN TỤC (POST gửi tin · GET/stream nhận dữ liệu từng khúc "<độ dài>\n[[id,[…]]]"),
+  //   nên không đợi "trọn phản hồi" như StreamChat cũ mà đọc DẦN từng khúc JSON hoàn chỉnh.
+  const AGENT_CHANNEL_RE = /flowCreationAgent\/streamCreationAgentChat/i;
+  const AGENT_TOOL_RE = /^(generate_[a-z0-9_]+|ask_for_permission)$/i;
+  // Tách mọi giá trị JSON ({…} hoặc […]) HOÀN CHỈNH trong chuỗi; trả về chỉ số sau giá trị
+  // hoàn chỉnh cuối cùng để phần dở dang chờ khúc sau.
+  function agentJsonValues(str) {
+    const s = String(str || '');
+    const values = [];
+    let i = 0, consumed = 0;
+    while (i < s.length) {
+      let start = -1;
+      for (let j = i; j < s.length; j++) { const c = s[j]; if (c === '[' || c === '{') { start = j; break; } }
+      if (start === -1) { consumed = s.length; break; }
+      let depth = 0, inStr = false, esc = false, end = -1;
+      for (let j = start; j < s.length; j++) {
+        const c = s[j];
+        if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+        if (c === '"') inStr = true;
+        else if (c === '[' || c === '{') depth++;
+        else if (c === ']' || c === '}') { depth--; if (depth === 0) { end = j; break; } }
+      }
+      if (end === -1) { consumed = start; break; }
+      try { values.push(JSON.parse(s.slice(start, end + 1))); } catch (e) {}
+      i = end + 1; consumed = i;
+    }
+    return { values, consumed };
+  }
+  // Chuỗi trông như JSON (payload lồng trong payload) → mở ra để tìm tiếp.
+  function agentExpand(node, depth) {
+    depth = depth || 0;
+    if (depth > 12) return node;
+    if (typeof node === 'string') {
+      const t = node.trim();
+      if (t.length > 1 && t.length < 4000000 && /^[[{]/.test(t)) { try { return agentExpand(JSON.parse(t), depth + 1); } catch (e) {} }
+      return node;
+    }
+    if (Array.isArray(node)) return node.map((x) => agentExpand(x, depth + 1));
+    if (node && typeof node === 'object') { const o = {}; for (const k of Object.keys(node)) o[k] = agentExpand(node[k], depth + 1); return o; }
+    return node;
+  }
+  const agentSnake = (k) => String(k).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  function agentFlatKv(obj, kv, depth) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 3) return kv;
+    for (const k of Object.keys(obj)) {
+      const key = agentSnake(k), v = obj[k];
+      if (/_ids$/.test(key)) { if (!(key in kv)) kv[key] = agentIdList(v); continue; }
+      if (v == null) continue;
+      if (typeof v === 'object' && !Array.isArray(v)) { agentFlatKv(v, kv, depth + 1); continue; }
+      if (Array.isArray(v)) continue;
+      if (!(key in kv)) kv[key] = v;
+    }
+    return kv;
+  }
+  // Lời gọi công cụ dạng ĐỐI TƯỢNG: {name:"generate_image", args:{prompt,…}} · {toolName, input}
+  // · {functionCall:{name,args}} · kết quả {name, response:{mediaId,…}}. Khoá camelCase → snake_case.
+  function agentFindObjToolCalls(node, out, depth) {
+    depth = depth || 0;
+    if (depth > 60 || !node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) { for (const x of node) agentFindObjToolCalls(x, out, depth + 1); return out; }
+    const name = ['name', 'toolName', 'tool_name', 'functionName', 'function_name', 'tool', 'toolId', 'tool_id']
+      .map((k) => node[k]).find((v) => typeof v === 'string' && AGENT_TOOL_RE.test(v));
+    if (name) {
+      const kv = {};
+      for (const k of ['args', 'arguments', 'parameters', 'params', 'input', 'toolArgs', 'tool_args', 'functionArgs', 'response', 'result', 'output', 'toolResult', 'tool_result', 'media', 'generatedMedia']) {
+        const v = node[k];
+        if (v && typeof v === 'object' && !Array.isArray(v)) agentFlatKv(v, kv, 0);
+      }
+      agentFlatKv(node, kv, 0);
+      if (kv.name === name) delete kv.name;
+      if (!kv.media_id) {
+        for (const k of ['media_key', 'generated_media_id', 'output_media_id', 'result_media_id']) if (kv[k]) { kv.media_id = kv[k]; break; }
+      }
+      out.push({ tool: name, kv, ref: String(kv.placeholder_frontend_id || kv.call_id || kv.tool_call_id || kv.id || '') });
+      return out;
+    }
+    for (const k of Object.keys(node)) agentFindObjToolCalls(node[k], out, depth + 1);
+    return out;
+  }
+  // Dự phòng khi phản hồi không phải dạng batchexecute "wrb.fr": quét mọi JSON trong chữ.
+  function agentFindLooseCalls(text, calls) {
+    const { values } = agentJsonValues(text);
+    for (const v of values) {
+      const x = agentExpand(v);
+      const before = calls.length;
+      agentFindToolCalls(x, calls);
+      if (calls.length === before) agentFindObjToolCalls(x, calls);
+    }
+    return calls;
+  }
   const agent = {
     on: false,
     images: false,          // có tải luôn ảnh khung đầu không
@@ -693,11 +826,15 @@
     const m = /\/project\/([0-9a-f-]{36})/i.exec(location.pathname || '');
     return m ? m[1] : '';
   }
-  function agentParseStream(text) {
+  function agentParseStream(text, opts) {
     const calls = [];
     for (const r of fbParse(text)) {
       if (r.data != null) agentFindToolCalls(r.data, calls);
     }
+    if (!calls.length) agentFindLooseCalls(text, calls); // v1.8.21: kênh WebChannel của Flow mới
+    agentHandleCalls(calls, opts);
+  }
+  function agentHandleCalls(calls, opts) {
     let added = 0;
     let permission = false;
     for (const c of calls) {
@@ -743,7 +880,8 @@
     // Một phản hồi StreamChat = trọn MỘT lượt trả lời của Agent. Báo sidepanel lượt đã
     // xong để nó gửi tiếp các mục Agent bỏ dở (lượt dừng sớm khi tin nhắn quá dài),
     // trừ khi Agent đang chờ Approve — video sẽ tới ở lượt sau.
-    post({ via: 'agentEvent', kind: 'agentEvent', event: 'turnEnd', permission });
+    // Kênh WebChannel mở liên tục: một khúc dữ liệu KHÔNG phải hết lượt → không báo turnEnd.
+    if (!(opts && opts.noTurnEnd)) post({ via: 'agentEvent', kind: 'agentEvent', event: 'turnEnd', permission });
   }
   // ── CHẨN ĐOÁN AGENT ── ghi TRỌN mỗi lượt StreamChat (tin nhắn gửi đi + phản hồi) cùng
   // bản tóm tắt: lệnh tạo ảnh/video, chữ Agent trả lời, ô lỗi Flow trả về. Mọi chuỗi
@@ -853,6 +991,109 @@
   function agentOnStream(text) {
     if (!agent.on || !text) return;
     try { agentParseStream(text); } catch (e) { post({ via: 'log', kind: 'log', message: '⚠️ Agent: không đọc được phản hồi StreamChat: ' + ((e && e.message) || e) }); }
+  }
+  // v1.8.21 — đọc dần kênh WebChannel: mỗi kết nối có bộ đệm riêng; chỉ phân tích các
+  //   khúc JSON đã HOÀN CHỈNH, phần dở dang giữ lại cho lần sau.
+  function agentChannelFeed(st, chunk, done) {
+    if (!st || !chunk && !done) return;
+    st.buf += chunk || '';
+    st.raw += chunk || '';
+    const { consumed } = agentJsonValues(st.buf);
+    const ready = st.buf.slice(0, consumed);
+    st.buf = st.buf.slice(consumed);
+    if (ready.trim() && agent.on) {
+      try { agentParseStream(ready, { noTurnEnd: true }); } catch (e) { post({ via: 'log', kind: 'log', message: '⚠️ Agent: không đọc được dữ liệu kênh chat mới: ' + ((e && e.message) || e) }); }
+    }
+    // Chẩn đoán: ghi lại dữ liệu kênh (đã che token) theo từng đợt, không dồn quá dày.
+    const now = Date.now();
+    if (st.raw.length > 0 && (done || (now - st.lastDiag > 10000 && st.raw.length > 200))) {
+      diagStream({ url: st.url, status: st.status || 0, ok: true, ms: now - st.t0, body: st.body, text: st.raw });
+      st.raw = '';
+      st.body = null;
+      st.lastDiag = now;
+    }
+  }
+  function agentChannelState(url, body) {
+    return { url: String(url || ''), buf: '', raw: '', t0: Date.now(), lastDiag: Date.now(), status: 0, body: body || null };
+  }
+  // Tin người dùng gửi đi qua kênh (POST có "__data__" dài) = bắt đầu một lượt của Agent.
+  function agentChannelMaybeTurnStart(bodyText) {
+    try {
+      const t = String(bodyText || '');
+      if (!/__data__|req\d+_/.test(t)) return;
+      let decoded = t;
+      try { decoded = decodeURIComponent(t.replace(/\+/g, ' ')); } catch (e) {}
+      if (decoded.length > 400) { agentTurnStart(); agentListingScanStart(); }
+    } catch (e) {}
+  }
+  // v1.8.21 — DỰ PHÒNG không phụ thuộc định dạng kênh chat: sau khi gửi tin, nếu kênh
+  //   chưa cho ra kết quả nào thì cứ 30 giây đọc danh sách media của project (Zzl0ze —
+  //   lệnh ĐỌC, không reCAPTCHA, không tạo gì) và ghép mã ảnh theo TIÊU ĐỀ ở đầu prompt
+  //   ("SHEET 01 – …", "LOCATION 01 – …", "THUMBNAIL", "SHOT 03 – keyframe/video") — Agent
+  //   được dặn giữ tiêu đề ở đầu prompt. Tối đa 10 phút mỗi lượt; dừng khi lượt mới bắt đầu.
+  const AGENT_TITLE_RE = /^[\s"'*=#>-]*(SHEET|LOCATION|THUMBNAIL|SHOT)\b\s*0*(\d{0,3})/i;
+  const AGENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const agentScan = { timer: null, until: 0, mediaAtStart: 0, pid: '' };
+  function agentListingPairs(data) {
+    const pairs = [];
+    const used = new Set();
+    // Trả về các prompt-có-tiêu-đề nằm trong node (sâu tối đa 3 tầng).
+    const titlesIn = (node, depth, acc) => {
+      if (depth > 3) return acc;
+      if (typeof node === 'string') { if (node.length >= 6 && AGENT_TITLE_RE.test(node)) acc.push(node); return acc; }
+      if (Array.isArray(node)) for (const x of node) titlesIn(x, depth + 1, acc);
+      return acc;
+    };
+    const walk = (node, depth) => {
+      if (!Array.isArray(node) || depth > 40) return;
+      for (const x of node) walk(x, depth + 1);            // ưu tiên bản ghi SÂU nhất (gần nhất)
+      const ids = node.filter((x) => typeof x === 'string' && AGENT_UUID_RE.test(x));
+      if (ids.length !== 1) return;
+      const titles = [...new Set(titlesIn(node, 0, []))].filter((t) => !used.has(t));
+      if (titles.length !== 1) return;
+      used.add(titles[0]);
+      pairs.push({ id: ids[0], prompt: titles[0] });
+    };
+    walk(agentExpand(data), 0);
+    return pairs;
+  }
+  async function agentListingScanOnce() {
+    agentScan.timer = null;
+    if (!agent.on || Date.now() > agentScan.until) return;
+    // Kênh chat đã cho ra kết quả trong lượt này → bộ đọc kênh đang chạy tốt, khỏi đọc danh sách.
+    if (agent.media.size > agentScan.mediaAtStart) return;
+    const pid = agentScan.pid || agentPid({});
+    if (pid) {
+      try {
+        const text = await fbCall('Zzl0ze', [`projects/${pid}`, null, null, null, [1]], { raw: true, timeoutMs: 60000 });
+        const calls = [];
+        for (const r of fbParse(text)) {
+          if (r.data == null) continue;
+          for (const pr of agentListingPairs(r.data)) {
+            if (agent.media.has(pr.id)) continue;
+            const head = pr.prompt.replace(/^[\s"'*=#>-]+/, '').slice(0, 60);
+            const isVideo = /^SHOT\b[^\n]{0,20}\bvideo\b/i.test(head);
+            calls.push({ tool: isVideo ? 'generate_video' : 'generate_image', kv: { media_id: pr.id, prompt: pr.prompt, display_name: head, project_id: pid }, ref: '' });
+          }
+        }
+        if (calls.length) {
+          diagEvent('listingFallback', { found: calls.length, titles: calls.map((c) => c.kv.display_name.slice(0, 40)) });
+          post({ via: 'log', kind: 'log', message: `🔎 Agent (Flow mới): đọc danh sách ảnh của dự án → thấy ${calls.length} mục mới theo tiêu đề.` });
+          agentHandleCalls(calls, { noTurnEnd: true });
+        }
+      } catch (e) {
+        diagEvent('listingError', { message: diagRedact(String((e && e.message) || e)).slice(0, 400) });
+      }
+    }
+    if (Date.now() < agentScan.until) agentScan.timer = setTimeout(agentListingScanOnce, 30000);
+  }
+  function agentListingScanStart() {
+    if (!agent.on) return;
+    clearTimeout(agentScan.timer);
+    agentScan.until = Date.now() + 10 * 60 * 1000;
+    agentScan.mediaAtStart = agent.media.size;
+    agentScan.pid = agentPid({});
+    agentScan.timer = setTimeout(agentListingScanOnce, 30000);
   }
   function agentSchedulePoll(ms) {
     if (agent.pollTimer) return;

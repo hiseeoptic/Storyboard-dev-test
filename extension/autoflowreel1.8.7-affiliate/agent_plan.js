@@ -459,14 +459,19 @@
     // Tiêu đề nằm ĐẦU prompt; chỉ xét 40 ký tự đầu để chữ "shot 2" trong thân prompt không gây nhầm.
     const head = prompt.replace(/^[\s"'*]+/, '').slice(0, 40);
     let m;
-    if (kind === 'video') {
-      m = /\bSHOT\s*0*(\d{1,3})\b/i.exec(head);
-      if (m) return 'SHOT ' + pad(m[1]);
-    } else {
-      if ((m = /\bSHEET\s*0*(\d{1,3})\b/i.exec(head))) return 'SHEET ' + pad(m[1]);
-      if ((m = /\bLOCATION\s*0*(\d{1,3})\b/i.exec(head))) return 'LOCATION ' + pad(m[1]);
-      if (/\bTHUMBNAIL\b/i.test(head)) return 'THUMBNAIL';
-      if ((m = /\bSHOT\s*0*(\d{1,3})\b/i.exec(head))) return 'SHOT ' + pad(m[1]);
+    // v1.8.21: Flow mới có thể không gửi lại prompt trong kết quả → xét cả TÊN Agent đặt.
+    const heads = [head, String((rec && rec.name) || '').replace(/^[\s"'*]+/, '').slice(0, 60)];
+    for (const h of heads) {
+      if (!h) continue;
+      if (kind === 'video') {
+        m = /\bSHOT\s*0*(\d{1,3})\b/i.exec(h);
+        if (m) return 'SHOT ' + pad(m[1]);
+      } else {
+        if ((m = /\bSHEET\s*0*(\d{1,3})\b/i.exec(h))) return 'SHEET ' + pad(m[1]);
+        if ((m = /\bLOCATION\s*0*(\d{1,3})\b/i.exec(h))) return 'LOCATION ' + pad(m[1]);
+        if (/\bTHUMBNAIL\b/i.test(h)) return 'THUMBNAIL';
+        if ((m = /\bSHOT\s*0*(\d{1,3})\b/i.exec(h))) return 'SHOT ' + pad(m[1]);
+      }
     }
     // Dự phòng: Agent bỏ tiêu đề → so các đoạn RIÊNG của từng prompt gốc (prompt manifest
     // có rất nhiều đoạn chung giữa các shot, nên chỉ tính đoạn không xuất hiện ở prompt khác).
