@@ -5267,6 +5267,14 @@ async function agentRunProject() {
   run.ctx = agentBuildCtx();
   run.state = Object.assign(agentSavedState(run.pid), { refs });
   run.videoIds = {}; run.skipped = new Set(); run.msgNo = 0; run.maxChars = AGENT_MAX_CHARS; run.agentReloaded = false;
+  // v1.8.23 — nhận lại kết quả Agent đã có (panel mở lại / cài lại giữa chừng) TRƯỚC khi
+  // tính kế hoạch, để không điền lại tin nhắn cho các mục đã tạo xong.
+  agentReplayOrphans(run);
+  if (!run.fresh) {
+    await sendToContentAwait({ action: 'AGENT_WATCH', on: true, images: !!document.getElementById('nf-agent-images')?.checked, reset: false, replay: true, pid: run.pid }, 5000);
+    await new Promise((r) => setTimeout(r, 1500));
+    if (agentRun !== run) return;
+  }
   const c = run.ctx;
   run.total = agentStageList(run).length;
   agentDiagNote('plan', { project: run.keys[run.pos], pid: run.pid, total: run.total, stages: agentStageList(run).map((s) => `${s.type}[${s.keys.join(',')}]`), madeAlready: Object.keys(run.state.media || {}) });
@@ -5489,7 +5497,44 @@ function agentExpectedPrompt(ctx, key, kind) {
   if (key === 'THUMBNAIL') return ctx.thumb ? ctx.thumb.prompt : '';
   const s = ctx.shots.find((x) => x.key === key); return s ? s.keyframePrompt : '';
 }
+// v1.8.23 — Kết quả Agent KHÔNG bao giờ bị bỏ im lặng nữa (1.8.22: thấy 5 ảnh mà không đi
+// tiếp, nhật ký không có dòng nào). Chưa có lượt chạy (panel vừa mở lại / vừa cài lại) →
+// giữ lại, bấm Bắt đầu thì nhận lại; project lệch → theo project tab Flow đang mở.
+const agentOrphans = new Map();
+let agentOrphanNoticeAt = 0;
+function agentKeepOrphan(m, why) {
+  if (!m || !m.mediaId) return;
+  const isNew = !agentOrphans.has(m.mediaId);
+  agentOrphans.set(m.mediaId, m);
+  if (isNew) agentDiagNote('resultOrphan', { why, mediaKind: m.mediaKind, mediaId: String(m.mediaId).slice(0, 12), name: String(m.name || '').slice(0, 60), pid: String(m.pid || '').slice(0, 8) });
+  if (Date.now() - agentOrphanNoticeAt < 20000) return;
+  agentOrphanNoticeAt = Date.now();
+  if (why === 'otherProject') addLog(`⚠️ Bỏ qua ảnh/video "${String(m.name || '').slice(0, 40)}" của project Flow khác (…${String(m.pid || '').slice(0, 8)}) — extension đang chạy cho project …${String((agentRun && agentRun.pid) || '').slice(0, 8)}. Mở đúng project rồi bấm "Điền lại tin nhắn hiện tại".`, 'warning');
+  else addLog(`ℹ️ Đã thấy ${agentOrphans.size} ảnh/video Agent tạo nhưng extension CHƯA ở lượt chạy Agent nào (panel vừa mở lại / vừa cài lại?). Bấm "▶ Bắt đầu" — extension nhận lại các ảnh này rồi điền tin nhắn kế tiếp, không tạo lại.`, 'warning');
+}
+async function agentAdoptPid(m) {
+  const run = agentRun; if (!run) return;
+  const tabPid = await agentFlowPid();
+  if (agentRun !== run) return;
+  if (tabPid && tabPid === m.pid && run.pid !== m.pid) {
+    addLog(`🔄 Tab Flow đang ở project …${String(m.pid).slice(0, 8)} (lúc bắt đầu ghi …${String(run.pid).slice(0, 8)}) — nhận kết quả theo project đang mở.`, 'warning');
+    agentDiagNote('pidAdopt', { from: String(run.pid).slice(0, 8), to: String(m.pid).slice(0, 8) });
+    run.pid = m.pid;
+  }
+  if (run.pid === m.pid) { agentOnResult(m); return; }
+  agentKeepOrphan(m, 'otherProject');
+}
+function agentReplayOrphans(run) {
+  const list = [...agentOrphans.values()].filter((m) => !m.pid || !run.pid || m.pid === run.pid);
+  if (!list.length) return;
+  agentDiagNote('replayOrphans', { count: list.length });
+  addLog(`♻️ Nhận lại ${list.length} kết quả Agent đã thấy trước khi bắt đầu.`, 'info');
+  list.forEach((m) => { agentOrphans.delete(m.mediaId); agentOnResult(m); });
+}
+const agentUnmatchedSeen = new Set();
 function agentOnResult(m) {
+  if (m && m.mediaId && (!agentRun || !agentRun.ctx || !agentRun.state)) { agentKeepOrphan(m, 'noRun'); return; }
+  if (m && m.mediaId && m.pid && agentRun.pid && m.pid !== agentRun.pid) { agentAdoptPid(m); return; }
   const run = agentRun; if (!run || !run.ctx || !m || !m.mediaId) return;
   if (m.pid && run.pid && m.pid !== run.pid) return;
   let key = window.AgentPlan.matchKey(run.ctx, m);
@@ -5497,6 +5542,10 @@ function agentOnResult(m) {
     // Agent bỏ tiêu đề → nhận shot theo mã keyframe (khung đầu hoặc ảnh tham chiếu đầu).
     const ids = [m.startId, ...(Array.isArray(m.refIds) ? m.refIds : [])].filter(Boolean);
     key = Object.keys(run.state.media).find((k) => /^SHOT /.test(k) && ids.includes(run.state.media[k])) || '';
+  }
+  if (!key && !agentUnmatchedSeen.has(m.mediaId)) {
+    agentUnmatchedSeen.add(m.mediaId);
+    addLog(`ℹ️ Agent tạo ${m.mediaKind === 'video' ? 'video' : 'ảnh'} "${String(m.name || m.prompt || '').slice(0, 50)}" — không có tiêu đề SHEET/LOCATION/THUMBNAIL/SHOT nên không xếp vào mục nào (ảnh tham chiếu nạp vào, hoặc ảnh Agent tự thêm).`, 'info');
   }
   if (!key) { agentDiagNote('resultUnmatched', { mediaKind: m.mediaKind, mediaId: String(m.mediaId).slice(0, 12), name: m.name || '', status: m.status || '', promptLength: String(m.prompt || '').length, promptHead: String(m.prompt || '').slice(0, 120) }); return; }
   if (/fail|error/i.test(m.status || '')) { agentDiagNote('resultFailed', { key, mediaKind: m.mediaKind, status: m.status }); addLog(`⚠️ Agent báo lỗi khi tạo ${key} — bấm "Điền lại tin nhắn hiện tại" để tạo lại mục còn thiếu.`, 'warning'); return; }

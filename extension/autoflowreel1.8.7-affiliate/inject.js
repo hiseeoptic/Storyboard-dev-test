@@ -866,6 +866,7 @@
         name: String(kv.display_name || (prev && prev.name) || ''),
         pid: agentPid(kv),
         status: String(kv.status || ''),
+        source: c.source || (prev && prev.source) || 'chat',
       });
       if (!prev) added++;
       if (!prev && c.source !== 'listing') agent.chatHits = (agent.chatHits || 0) + 1;
@@ -1131,6 +1132,15 @@
     if (Date.now() < agentScan.until) agentScan.timer = setTimeout(agentListingScanOnce, 30000);
   }
 
+  function agentReplay(pid) {
+    let n = 0;
+    for (const [id, rec] of agent.media) {
+      if (pid && rec.pid && rec.pid !== pid) continue;
+      n++;
+      post({ via: 'agentResult', kind: 'agentResult', mediaId: id, mediaKind: rec.kind, prompt: rec.prompt, name: rec.name, status: rec.status, startId: '', refIds: [], pid: rec.pid, source: rec.source || 'chat' });
+    }
+    diagEvent('replay', { pid: pid.slice(0, 8), count: n });
+  }
   function agentListingScanStart() {
     if (!agent.on) return;
     clearTimeout(agentScan.timer);
@@ -1196,6 +1206,9 @@
     if (ev.source !== window) return;
     const d = ev.data;
     if (d && d.__afAgentUploadRefs === true) { agentUploadRefs(d); return; }
+    // v1.8.23 — sidepanel vừa (bắt đầu lại) lượt chạy: gửi lại mọi kết quả Agent trang đã
+    // thấy cho project này (panel đóng/mở lại hoặc vừa cài lại thì kết quả cũ đã bị mất).
+    if (d && d.__afAgentReplay === true) { agentReplay(String(d.pid || '')); return; }
     if (!d || d.__afAgentWatch !== true) return;
     agent.on = !!d.on;
     agent.images = !!d.images;

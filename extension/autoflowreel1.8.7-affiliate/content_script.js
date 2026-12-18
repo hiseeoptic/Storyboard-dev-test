@@ -4516,6 +4516,7 @@
         const cfg = { on: !!msg.on, images: !!msg.images };
         try { chrome.storage.local.set({ afAgentWatch: cfg }); } catch (e) {}
         pushAgentWatch(cfg, !!msg.reset);
+        if (msg.replay) { try { window.postMessage({ __afAgentReplay: true, pid: String(msg.pid || '') }, '*'); } catch (e) {} }
         sendResponse({ success: true, newFlow: isNewFlowHost() });
         break;
       }

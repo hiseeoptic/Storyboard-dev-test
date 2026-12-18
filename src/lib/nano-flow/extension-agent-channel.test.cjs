@@ -53,6 +53,7 @@ function makeBrowser(fetchImpl, opts = {}) {
   vm.runInContext(injectSrc, context, { filename: "inject.js" });
   // Bật "nghe kết quả Agent" như sidepanel làm khi bắt đầu chế độ Agent.
   (listeners.message || []).forEach((fn) => { try { fn({ source: window, data: { __afAgentWatch: true, on: true, images: false } }); } catch (e) {} });
+  context.__messageListeners = listeners.message || [];
   return { window, context, posts, timers, FakeXHR: context.XMLHttpRequest };
 }
 
@@ -257,4 +258,30 @@ test("listing scanner keeps reading after the first items, then guesses the turn
   assert.equal(turnEnds()[0].source, "listing");
   await runScan();
   assert.equal(turnEnds().length, 1, "only once per turn");
+});
+
+// ── v1.8.23 ───────────────────────────────────────────────────────────────────
+test("replay re-posts the results the page already saw (only for the asked project)", async () => {
+  const b = makeBrowser();
+  const back = new b.FakeXHR();
+  back.open("GET", CHANNEL + "?VER=8&RID=rpc&SID=abc&TYPE=xmlhttp");
+  back.send();
+  const res = (n, name) => frame([[n, [{ toolResponse: { id: "c" + n, name: "generate_image", response: { mediaId: ID(n), displayName: name, status: "MEDIA_STATUS_SUCCESSFUL" } } }]]]);
+  back.readyState = 3;
+  back.responseText = res(1, "SHEET 01 – Na") + res(2, "THUMBNAIL");
+  back.fire("progress");
+  await flush();
+  assert.equal(results(b.posts).length, 2);
+  b.posts.length = 0;
+  // Gửi yêu cầu "gửi lại" như content_script làm khi sidepanel bắt đầu lại lượt chạy.
+  b.replay = (pid) => { for (const fn of b.context.__messageListeners) fn({ source: b.window, data: { __afAgentReplay: true, pid } }); };
+  b.replay(PID);
+  await flush();
+  const again = results(b.posts);
+  assert.deepEqual(again.map((r) => r.mediaId), [ID(1), ID(2)]);
+  assert.ok(again.every((r) => r.pid === PID && r.source === "chat"));
+  b.posts.length = 0;
+  b.replay("ffffffff-ffff-4fff-8fff-ffffffffffff");
+  await flush();
+  assert.equal(results(b.posts).length, 0, "other project → nothing");
 });
