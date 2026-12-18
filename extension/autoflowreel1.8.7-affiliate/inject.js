@@ -854,7 +854,7 @@
       const a = agent.args.get(ph) || {};
       const isVideo = /video/.test(c.tool);
       const prev = agent.media.get(id);
-      const prompt = a.prompt || (prev && prev.prompt) || '';
+      const prompt = a.prompt || (prev && prev.prompt) || String(kv.prompt || '');   // v1.8.22: kết quả kèm sẵn prompt (kênh mới / danh sách)
       // Agent có thể viết lại prompt và bỏ "SHOT NN" → video lấy số shot từ ảnh khung đầu.
       // Video tạo bằng ảnh tham chiếu: ảnh đầu (keyframe) mang số shot.
       const startRec = [a.startId, ...(a.refIds || [])].map((x) => x && agent.media.get(String(x))).find((r) => r && r.shot) || null;
@@ -868,9 +868,10 @@
         status: String(kv.status || ''),
       });
       if (!prev) added++;
+      if (!prev && c.source !== 'listing') agent.chatHits = (agent.chatHits || 0) + 1;
       agent.media.set(id, rec);
       // Sidepanel ghép kết quả vào đúng mục (SHEET/LOCATION/THUMBNAIL/SHOT) để dựng tin nhắn kế tiếp.
-      post({ via: 'agentResult', kind: 'agentResult', mediaId: id, mediaKind: rec.kind, prompt: rec.prompt, name: rec.name, status: rec.status, startId: String(a.startId || ''), refIds: a.refIds || [], pid: rec.pid });
+      post({ via: 'agentResult', kind: 'agentResult', mediaId: id, mediaKind: rec.kind, prompt: rec.prompt, name: rec.name, status: rec.status, startId: String(a.startId || ''), refIds: a.refIds || [], pid: rec.pid, source: c.source || 'chat' });
     }
     if (added) {
       const v = Array.from(agent.media.values());
@@ -1036,48 +1037,75 @@
   const agentScan = { timer: null, until: 0, mediaAtStart: 0, pid: '' };
   function agentListingPairs(data) {
     const pairs = [];
+    let pending = 0;
     const used = new Set();
-    // Trả về các prompt-có-tiêu-đề nằm trong node (sâu tối đa 3 tầng).
-    const titlesIn = (node, depth, acc) => {
+    // Mọi chuỗi nằm trong node (sâu tối đa 3 tầng) — tên, prompt, trạng thái của 1 bản ghi.
+    const strsIn = (node, depth, acc) => {
       if (depth > 3) return acc;
-      if (typeof node === 'string') { if (node.length >= 6 && AGENT_TITLE_RE.test(node)) acc.push(node); return acc; }
-      if (Array.isArray(node)) for (const x of node) titlesIn(x, depth + 1, acc);
+      if (typeof node === 'string') acc.push(node);
+      else if (Array.isArray(node)) for (const x of node) strsIn(x, depth + 1, acc);
       return acc;
     };
+    // "SHEET 01 – Bố" và "SHEET 01 – character sheet: Bố\n{…}" cùng là mục SHEET 1.
+    const keyOf = (t) => { const m = AGENT_TITLE_RE.exec(t); return m ? `${m[1].toUpperCase()} ${m[2] ? Number(m[2]) : ''}`.trim() : ''; };
     const walk = (node, depth) => {
       if (!Array.isArray(node) || depth > 40) return;
       for (const x of node) walk(x, depth + 1);            // ưu tiên bản ghi SÂU nhất (gần nhất)
       const ids = node.filter((x) => typeof x === 'string' && AGENT_UUID_RE.test(x));
-      if (ids.length !== 1) return;
-      const titles = [...new Set(titlesIn(node, 0, []))].filter((t) => !used.has(t));
-      if (titles.length !== 1) return;
-      used.add(titles[0]);
-      pairs.push({ id: ids[0], prompt: titles[0] });
+      if (ids.length !== 1 || used.has(ids[0])) return;
+      const strs = strsIn(node, 0, []);
+      const titles = [...new Set(strs.filter((t) => t.length >= 6 && AGENT_TITLE_RE.test(t)))].filter((t) => !used.has(t));
+      if (!titles.length) return;
+      if (new Set(titles.map(keyOf)).size !== 1) return;  // 2 mục khác nhau trong 1 node → không phải 1 bản ghi
+      // v1.8.22 — trạng thái của bản ghi: đang tạo → đợi vòng sau; lỗi → báo lỗi (để gửi lại mục đó).
+      const st = strs.find((t) => /^[A-Z0-9_]*STATUS_[A-Z_]+$/.test(t)) || '';
+      if (/PENDING|ACTIVE|PROCESS|RUNNING|PROGRESS|QUEUED/.test(st)) { pending++; return; }
+      const status = /FAIL|ERROR|CANCEL|BLOCK|FILTER|UNSAFE|REJECT/.test(st) ? 'failed' : '';
+      const byLen = titles.slice().sort((a, b) => a.length - b.length);
+      const title = byLen[0];                              // ngắn nhất ≈ tên hiển thị
+      let prompt = byLen[byLen.length - 1];                // dài nhất ≈ prompt Agent đã dùng
+      // Agent chỉ đặt tiêu đề ở TÊN, prompt bắt đầu bằng chữ khác → lấy đoạn văn dài nhất của bản ghi.
+      if (prompt.length < 150) {
+        const prose = strs.filter((t) => t.length >= 150 && !/^(?:https?:|data:)/i.test(t) && (t.match(/\s/g) || []).length >= 15)
+          .sort((a, b) => b.length - a.length)[0];
+        if (prose) prompt = prose;
+      }
+      titles.forEach((t) => used.add(t));
+      used.add(ids[0]);
+      pairs.push({ id: ids[0], title, prompt, status });
     };
     walk(agentExpand(data), 0);
+    pairs.pending = pending;
     return pairs;
   }
   async function agentListingScanOnce() {
     agentScan.timer = null;
     if (!agent.on || Date.now() > agentScan.until) return;
-    // Kênh chat đã cho ra kết quả trong lượt này → bộ đọc kênh đang chạy tốt, khỏi đọc danh sách.
-    if (agent.media.size > agentScan.mediaAtStart) return;
+    // Kênh chat đã tự cho ra kết quả trong lượt này → bộ đọc kênh chạy tốt, khỏi đọc danh sách.
+    // (v1.8.22: chỉ tính kết quả từ KÊNH CHAT — trước đây tính cả kết quả do chính danh sách
+    // tìm ra nên đọc được vài ảnh đầu là thôi đọc, các keyframe sau không bao giờ được nhận.)
+    if ((agent.chatHits || 0) > agentScan.chatAtStart) return;
     const pid = agentScan.pid || agentPid({});
+    let scanned = false, fresh = 0, pending = 0;
     if (pid) {
       try {
         const text = await fbCall('Zzl0ze', [`projects/${pid}`, null, null, null, [1]], { raw: true, timeoutMs: 60000 });
         const calls = [];
         for (const r of fbParse(text)) {
           if (r.data == null) continue;
-          for (const pr of agentListingPairs(r.data)) {
+          const prs = agentListingPairs(r.data);
+          pending += prs.pending || 0;
+          for (const pr of prs) {
             if (agent.media.has(pr.id)) continue;
-            const head = pr.prompt.replace(/^[\s"'*=#>-]+/, '').slice(0, 60);
+            const head = String(pr.title || pr.prompt).replace(/^[\s"'*=#>-]+/, '').slice(0, 60);
             const isVideo = /^SHOT\b[^\n]{0,20}\bvideo\b/i.test(head);
-            calls.push({ tool: isVideo ? 'generate_video' : 'generate_image', kv: { media_id: pr.id, prompt: pr.prompt, display_name: head, project_id: pid }, ref: '' });
+            calls.push({ tool: isVideo ? 'generate_video' : 'generate_image', kv: { media_id: pr.id, prompt: pr.prompt, display_name: head, project_id: pid, status: pr.status }, ref: '', source: 'listing' });
           }
         }
+        scanned = true;
         if (calls.length) {
-          diagEvent('listingFallback', { found: calls.length, titles: calls.map((c) => c.kv.display_name.slice(0, 40)) });
+          fresh = calls.length;
+          diagEvent('listingFallback', { found: calls.length, pending, titles: calls.map((c) => c.kv.display_name.slice(0, 40)), promptLengths: calls.map((c) => String(c.kv.prompt || '').length), failed: calls.filter((c) => c.kv.status === 'failed').length });
           post({ via: 'log', kind: 'log', message: `🔎 Agent (Flow mới): đọc danh sách ảnh của dự án → thấy ${calls.length} mục mới theo tiêu đề.` });
           agentHandleCalls(calls, { noTurnEnd: true });
         }
@@ -1085,13 +1113,33 @@
         diagEvent('listingError', { message: diagRedact(String((e && e.message) || e)).slice(0, 400) });
       }
     }
+    // v1.8.22 — Flow mới không báo "Agent xong lượt" theo cách extension đọc được. Đoán theo
+    // danh sách: lượt đã chạy ≥ 2 phút và 3 lần đọc liền (90 giây) không có mục mới, không mục
+    // nào đang tạo → báo hết lượt để sidepanel điền sẵn tin nhắn kế / tin bù mục còn thiếu
+    // (người dùng vẫn tự nhấn Enter). Vẫn đọc tiếp để nhận kết quả về muộn.
+    if (scanned) {
+      if (fresh || pending) {
+        agentScan.stable = 0;
+        if (fresh) agentScan.until = Math.min(Math.max(agentScan.until, Date.now() + 15 * 60 * 1000), agentScan.startedAt + 45 * 60 * 1000);
+      } else agentScan.stable = (agentScan.stable || 0) + 1;
+      if (!agentScan.turnEndSent && agentScan.stable >= 3 && Date.now() - agentScan.startedAt >= 120000) {
+        agentScan.turnEndSent = true;
+        diagEvent('listingTurnEnd', { afterMs: Date.now() - agentScan.startedAt, media: agent.media.size });
+        post({ via: 'agentEvent', kind: 'agentEvent', event: 'turnEnd', permission: false, source: 'listing' });
+      }
+    }
     if (Date.now() < agentScan.until) agentScan.timer = setTimeout(agentListingScanOnce, 30000);
   }
+
   function agentListingScanStart() {
     if (!agent.on) return;
     clearTimeout(agentScan.timer);
-    agentScan.until = Date.now() + 10 * 60 * 1000;
+    agentScan.until = Date.now() + 20 * 60 * 1000;
     agentScan.mediaAtStart = agent.media.size;
+    agentScan.chatAtStart = agent.chatHits || 0;
+    agentScan.startedAt = Date.now();
+    agentScan.stable = 0;
+    agentScan.turnEndSent = false;
     agentScan.pid = agentPid({});
     agentScan.timer = setTimeout(agentListingScanOnce, 30000);
   }

@@ -513,5 +513,15 @@
     return Math.min(1, g.length / e.length);
   }
 
-  return { AGENT_TURN_CHARS, sheetPrompt, refUploads, buildContext, resolveIds, videoRefIds, stages, messageFor, matchKey, fidelity, clampDuration };
+  // v1.8.22 — Có đọc được nguyên văn prompt Agent đã dùng không? Kết quả lấy từ DANH SÁCH
+  // dự án (Flow mới) thường chỉ có tên/tiêu đề ngắn; kết quả không kèm prompt → không biết.
+  // Khi không biết thì KHÔNG được kết luận "Agent đã rút gọn prompt" (báo nhầm ~0%).
+  function promptKnown(got, source) {
+    const g = String(got || '').replace(/\s+/g, ' ').trim();
+    if (!g) return false;
+    if (source === 'listing' && g.length < 150) return false;
+    return true;
+  }
+
+  return { AGENT_TURN_CHARS, sheetPrompt, refUploads, buildContext, resolveIds, videoRefIds, stages, messageFor, matchKey, fidelity, clampDuration, promptKnown };
 });

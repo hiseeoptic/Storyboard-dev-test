@@ -16,7 +16,7 @@ const PID = "0f1e2d3c-4b5a-4968-8776-655443322110";
 const CHANNEL = "https://aisandbox-pa-webchannel.clients6.google.com/v1/flowCreationAgent/streamCreationAgentChat/channel";
 const ID = (n) => `${String(n).repeat(8)}-${String(n).repeat(4)}-4${String(n).repeat(3)}-8${String(n).repeat(3)}-${String(n).repeat(12)}`;
 
-function makeBrowser(fetchImpl) {
+function makeBrowser(fetchImpl, opts = {}) {
   const posts = [];
   const listeners = {};
   const timers = [];
@@ -30,10 +30,10 @@ function makeBrowser(fetchImpl) {
   }
   const window = {
     location: { pathname: `/project/${PID}`, hostname: "flow.google.com", href: `https://flow.google.com/project/${PID}` },
-    fetch: fetchImpl ? async () => fetchImpl() : async () => new Response("", { status: 200 }),
+    fetch: fetchImpl ? async (input, init) => fetchImpl(input, init) : async () => new Response("", { status: 200 }),
     addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
     postMessage: (data) => { posts.push(data); },
-    WIZ_global_data: {},
+    WIZ_global_data: opts.wiz || {},
   };
   window.window = window;
   window.self = window;
@@ -45,7 +45,7 @@ function makeBrowser(fetchImpl) {
     history: { pushState() {}, replaceState() {}, state: null },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
-    console, JSON, Math, Date, Promise, Error, Array, Object, String, Number, Boolean, RegExp, Map, Set,
+    console, JSON, Math, Date: opts.Date || Date, Promise, Error, Array, Object, String, Number, Boolean, RegExp, Map, Set,
     TextDecoder, TextEncoder, URL, URLSearchParams, AbortController, Blob, Response, ReadableStream, encodeURIComponent, decodeURIComponent,
     PopStateEvent: class {}, Event: class {}, CustomEvent: class {},
   };
@@ -165,4 +165,96 @@ test("the old StreamChat response (batchexecute wrb.fr) still works and still en
   assert.equal(got.length, 1);
   assert.equal(got[0].mediaId, ID(7));
   assert.ok(b.posts.some((p) => p.kind === "agentEvent" && p.event === "turnEnd"));
+});
+
+// ── v1.8.22 ───────────────────────────────────────────────────────────────────
+const grabFn = (name) => {
+  const i = injectSrc.indexOf("  function " + name + "(");
+  const j = injectSrc.indexOf("\n  }\n", i);
+  assert.ok(i !== -1 && j !== -1, name);
+  return injectSrc.slice(i, j + 4);
+};
+const listingPairs = () => {
+  const consts = injectSrc.match(/const AGENT_TITLE_RE = .*;\n/)[0] + injectSrc.match(/const AGENT_UUID_RE = .*;\n/)[0];
+  return new Function(consts + grabFn("agentExpand") + grabFn("agentListingPairs") + "; return agentListingPairs;")();
+};
+const LONG = (title) => `${title}\n` + "Photoreal vertical keyframe, the father leans over the dining table while Na watches, soft kitchen light, ".repeat(3);
+
+test("listing: a record with a short name AND the full prompt is one item, prompt = the long one", () => {
+  const fn = listingPairs();
+  const pairs = fn([[[null, null, ID(1), ["SHEET 01 – Bố", LONG("SHEET 01 – character sheet: Bố")]]]]);
+  assert.equal(pairs.length, 1);
+  assert.equal(pairs[0].id, ID(1));
+  assert.equal(pairs[0].title, "SHEET 01 – Bố");
+  assert.ok(pairs[0].prompt.length > 150 && pairs[0].prompt.startsWith("SHEET 01 – character sheet"));
+});
+
+test("listing: title only in the name → the record's long prose is taken as the prompt", () => {
+  const fn = listingPairs();
+  const prose = "A warm family kitchen at dusk, the father in a grey t-shirt holds a bowl while the little girl points at the chopsticks, ".repeat(2);
+  const pairs = fn([[[null, null, ID(2), ["SHOT 02 – keyframe", prose, "https://example.invalid/" + "x".repeat(200)]]]]);
+  assert.equal(pairs.length, 1);
+  assert.equal(pairs[0].title, "SHOT 02 – keyframe");
+  assert.equal(pairs[0].prompt, prose);
+});
+
+test("listing: items still generating are left for the next scan; failed ones are marked failed", () => {
+  const fn = listingPairs();
+  const pairs = fn([[
+    [null, null, ID(3), ["SHOT 03 – keyframe", "MEDIA_GENERATION_STATUS_PENDING"]],
+    [null, null, ID(4), ["SHOT 04 – keyframe", "MEDIA_GENERATION_STATUS_FAILED"]],
+    [null, null, ID(5), ["SHOT 01 – keyframe", "MEDIA_GENERATION_STATUS_SUCCESSFUL"]],
+  ]]);
+  assert.equal(pairs.pending, 1);
+  assert.deepEqual(pairs.map((p) => [p.id, p.status]), [[ID(4), "failed"], [ID(5), ""]]);
+});
+
+test("promptKnown: a title-only prompt from the project listing is not judged as 'rewritten'", () => {
+  assert.equal(AgentPlan.promptKnown("", "chat"), false);
+  assert.equal(AgentPlan.promptKnown("SHEET 03 – character sheet: Na", "listing"), false);
+  assert.equal(AgentPlan.promptKnown(LONG("SHEET 03 – character sheet: Na"), "listing"), true);
+  assert.equal(AgentPlan.promptKnown("short but captured from the generate call", "chat"), true);
+});
+
+test("listing scanner keeps reading after the first items, then guesses the turn end", async () => {
+  let clock = 1_000_000;
+  class FakeDate extends Date { static now() { return clock; } }
+  // Danh sách dự án lớn dần: lần 1 có SHOT 01 + 02, lần 2 thêm SHOT 03 + 04, sau đó đứng yên.
+  const snapshots = [
+    [[null, null, ID(1), ["SHOT 01 – keyframe"]], [null, null, ID(2), ["SHOT 02 – keyframe"]]],
+    [[null, null, ID(1), ["SHOT 01 – keyframe"]], [null, null, ID(2), ["SHOT 02 – keyframe"]], [null, null, ID(3), ["SHOT 03 – keyframe"]], [null, null, ID(4), ["SHOT 04 – keyframe"]]],
+  ];
+  let reads = 0;
+  const fetchImpl = (input) => {
+    assert.match(String(input), /rpcids=Zzl0ze/);
+    const data = snapshots[Math.min(reads++, snapshots.length - 1)];
+    const body = JSON.stringify([["wrb.fr", "Zzl0ze", JSON.stringify([data]), null, null, null, "generic"]]);
+    return new Response(`)]}'\n\n${body.length}\n${body}\n`, { status: 200 });
+  };
+  const b = makeBrowser(fetchImpl, { wiz: { SNlM0e: "fake-session" }, Date: FakeDate });
+  const xhr = new b.FakeXHR();
+  xhr.open("POST", CHANNEL + "?VER=8&RID=1");
+  xhr.send("count=1&ofs=0&req0___data__=" + encodeURIComponent(JSON.stringify({ text: "MESSAGE 2 — " + "k".repeat(800) })));
+  await flush();
+  const runScan = async () => {
+    const t = b.timers.filter((x) => x.ms === 30000 && !x.ran).pop();
+    assert.ok(t, "a scan is scheduled");
+    t.ran = true;
+    clock += 30000;
+    t.fn();
+    for (let k = 0; k < 30; k++) await flush();
+  };
+  await runScan();
+  assert.deepEqual(results(b.posts).map((r) => r.mediaId), [ID(1), ID(2)]);
+  assert.ok(results(b.posts).every((r) => r.source === "listing"));
+  await runScan();   // 1.8.21 dừng đọc ở đây → SHOT 03/04 không bao giờ được nhận
+  assert.deepEqual(results(b.posts).map((r) => r.mediaId), [ID(1), ID(2), ID(3), ID(4)]);
+  const turnEnds = () => b.posts.filter((p) => p.kind === "agentEvent" && p.event === "turnEnd");
+  await runScan(); await runScan();
+  assert.equal(turnEnds().length, 0, "not yet: only 2 quiet scans");
+  await runScan();
+  assert.equal(turnEnds().length, 1);
+  assert.equal(turnEnds()[0].source, "listing");
+  await runScan();
+  assert.equal(turnEnds().length, 1, "only once per turn");
 });

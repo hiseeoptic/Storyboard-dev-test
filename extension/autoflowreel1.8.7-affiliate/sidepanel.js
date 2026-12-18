@@ -5501,7 +5501,8 @@ function agentOnResult(m) {
   if (!key) { agentDiagNote('resultUnmatched', { mediaKind: m.mediaKind, mediaId: String(m.mediaId).slice(0, 12), name: m.name || '', status: m.status || '', promptLength: String(m.prompt || '').length, promptHead: String(m.prompt || '').slice(0, 120) }); return; }
   if (/fail|error/i.test(m.status || '')) { agentDiagNote('resultFailed', { key, mediaKind: m.mediaKind, status: m.status }); addLog(`⚠️ Agent báo lỗi khi tạo ${key} — bấm "Điền lại tin nhắn hiện tại" để tạo lại mục còn thiếu.`, 'warning'); return; }
   const fid = window.AgentPlan.fidelity(agentExpectedPrompt(run.ctx, key, m.mediaKind), m.prompt);
-  agentDiagNote('result', { key, mediaKind: m.mediaKind, mediaId: String(m.mediaId).slice(0, 12), status: m.status || '', fidelity: Math.round(fid * 100) / 100, promptLength: String(m.prompt || '').length });
+  const known = window.AgentPlan.promptKnown ? window.AgentPlan.promptKnown(m.prompt, m.source) : true;
+  agentDiagNote('result', { key, mediaKind: m.mediaKind, mediaId: String(m.mediaId).slice(0, 12), status: m.status || '', fidelity: known ? Math.round(fid * 100) / 100 : null, promptLength: String(m.prompt || '').length, source: m.source || '' });
   if (m.mediaKind === 'video') {
     if (run.videoIds[m.mediaId]) return;
     run.videoIds[m.mediaId] = key;
@@ -5509,6 +5510,13 @@ function agentOnResult(m) {
     if (run.state.media[key] === m.mediaId) return;
     run.state.media[key] = m.mediaId;
     agentPersistState(run);
+  }
+  if (!known) {
+    // v1.8.22 — Flow mới: mã ảnh lấy từ danh sách dự án, chỉ có tên/tiêu đề → không đo được
+    // Agent có giữ prompt hay không. Không báo "rút gọn ~0%" nữa (đó là báo nhầm của 1.8.21).
+    addLog(`✅ ${key}${m.mediaKind === 'video' ? ' (video)' : ''} → ${String(m.mediaId).slice(0, 8)}… · nhận từ danh sách dự án Flow (extension chỉ đọc được tên, chưa đọc được nguyên văn prompt — không phải Agent xoá prompt)`, 'success');
+    agentCheckAdvance();
+    return;
   }
   addLog(fid >= 0.95 ? `✅ ${key}${m.mediaKind === 'video' ? ' (video)' : ''} → ${String(m.mediaId).slice(0, 8)}… · prompt giữ nguyên`
     : `⚠️ ${key}${m.mediaKind === 'video' ? ' (video)' : ''} → ${String(m.mediaId).slice(0, 8)}… · Agent đã TỰ VIẾT LẠI / RÚT GỌN prompt (còn ~${Math.round(fid * 100)}%) — thường do Flow từ chối prompt gốc. Kết quả này không theo đủ kịch bản (camera, thoại, khóa nhân vật): xoá nó và tạo lại mục này, hoặc dùng chế độ thường để gửi nguyên prompt.`, fid >= 0.95 ? 'success' : 'warning');
@@ -5533,7 +5541,7 @@ function agentOnTurnStart() {
   const run = agentRun; if (!run) return;
   run.turnSeq = (run.turnSeq || 0) + 1;
 }
-function agentOnTurnEnd(permission) {
+function agentOnTurnEnd(permission, source) {
   let missingNow = [];
   try { if (agentRun && agentRun.stage && agentRun.state) missingNow = agentStageKeysLeft(agentRun, agentRun.stage); } catch (e) {}
   agentDiagNote('turnEnd', { permission, stage: agentRun && agentRun.stage ? agentRun.stage.type : '', missing: missingNow });
@@ -5541,6 +5549,17 @@ function agentOnTurnEnd(permission) {
   const stage = run.stage;
   const seq = run.turnSeq = (run.turnSeq || 0) + 1;
   if (permission) return;   // Agent đang chờ Approve — video tới ở lượt sau
+  if (source === 'listing') agentDiagNote('turnEndGuess', { stage: stage.type });
+  if (source === 'listing' && stage.type === 'videos') {
+    // v1.8.22 — "hết lượt" ở Flow mới chỉ là ĐOÁN (90 giây không có mục mới). Video render
+    // lâu và có thể đang chờ Approve → KHÔNG tự điền lại video (tránh tạo trùng, tốn credit).
+    setTimeout(() => {
+      if (agentRun !== run || run.busy || run.stage !== stage) return;
+      const missing = agentStageKeysLeft(run, stage);
+      if (missing.length) addLog(`⏳ Chưa thấy video ${missing.join(', ')} trong dự án. Nếu Agent đang chờ bạn bấm Approve thì nhấn Enter; nếu Agent đã xong hẳn (không còn "Thinking…") mà vẫn thiếu, bấm "Điền lại tin nhắn hiện tại" rồi Enter.`, 'warning');
+    }, AGENT_TURN_SETTLE_MS);
+    return;
+  }
   setTimeout(() => {
     if (agentRun !== run || run.busy || run.stage !== stage || run.turnSeq !== seq) return;
     const sent = new Set(Object.values(run.videoIds || {}));
@@ -5559,6 +5578,7 @@ function agentOnTurnEnd(permission) {
       return;
     }
     addLog(`🔁 Agent dừng lượt khi mới làm một phần — còn thiếu ${missing.join(', ')}. Đã điền sẵn tin nhắn cho các mục còn thiếu, nhấn Enter để gửi.`, 'warning');
+    if (source === 'listing') addLog('ℹ️ Flow mới: extension đoán Agent đã xong lượt vì 90 giây không có ảnh mới. Nếu Agent vẫn còn "Thinking…" thì đợi xong rồi mới nhấn Enter.', 'info');
     agentDeliver(true);
   }, AGENT_TURN_SETTLE_MS);
 }
@@ -5639,7 +5659,7 @@ function initAgentMode() {
     if (m.type === 'AGENT_EVENT' && m.event === 'permission') agentDiagNote('permission', {});
     if (m.type === 'AGENT_RESULT') agentOnResult(m);
     if (m.type === 'AGENT_EVENT' && m.event === 'turnStart') agentOnTurnStart();
-    if (m.type === 'AGENT_EVENT' && m.event === 'turnEnd') agentOnTurnEnd(!!m.permission);
+    if (m.type === 'AGENT_EVENT' && m.event === 'turnEnd') agentOnTurnEnd(!!m.permission, m.source || '');
     if (m.type === 'AGENT_MEDIA_SAVED') {
       agentDiagNote('mediaSaved', { ok: !!m.ok, mediaKind: m.mediaKind, name: m.name || '' });
       agentSay(m.ok ? `⬇️ Đã tải ${m.name}` : `❌ Tải lỗi: ${m.name}`, 'quiet');
