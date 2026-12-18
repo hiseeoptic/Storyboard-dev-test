@@ -4,7 +4,7 @@
 // Flow mới chặn lệnh tạo do extension gửi, nên mọi ảnh/video phải do Agent tạo khi
 // người dùng gửi tin nhắn. Module này biến manifest thành các TIN NHẮN theo thứ tự
 // pipeline cũ (genNanoImages / genNanoVideos) — thường 3 tin, mỗi tin gom mọi mục cùng
-// lúc; bước nào có tổng prompt quá sức Agent một lượt (AGENT_TURN_CHARS) thì chia nhỏ:
+// lúc (chỉ chia khi người dùng đặt "Mục / tin nhắn" hoặc khung chat cắt chữ):
 //   1. SHEET trang phục nhân vật (16:9, ref = ảnh nhân vật đã nạp; đổi đồ → sheet mới)
 //      + ảnh BỐI CẢNH chuẩn (16:9, khi bối cảnh không có ảnh nạp)
 //      + THUMBNAIL (ref = sản phẩm + ảnh nhân vật đã nạp — sheet chưa có lúc này)
@@ -283,6 +283,10 @@
   const NO_REWRITE = 'A PROMPT that is a JSON object is pasted WHOLE — from its title through the final closing brace — never turned into prose, never reduced to its action text, never trimmed. If a generation is refused or fails, do NOT rewrite, soften, shorten or re-word its prompt and do NOT retry it with your own wording: skip that item and tell me its title and the exact error message.';
   const NO_QUESTIONS = 'Do NOT ask me any questions and do not suggest alternatives — just generate.';
   const ALL_AT_ONCE = 'Generate ALL of them in this one turn (they are independent of each other) — do not stop after the first ones and do not wait for me between items.';
+  // Chẩn đoán 27/10/2026: sau khi tạo 1 keyframe, Agent còn chép lại NGUYÊN prompt
+  // vào một thẻ gallery (phản hồi 107.728 ký tự cho 1 ảnh). Mỗi chữ chép lại là
+  // chỗ mất đi của các mục còn lại trong cùng lượt.
+  const REPLY_RULE = 'When finished, reply with ONLY the list of titles you produced — do not repeat, quote or summarize any prompt, and do not show a gallery, options or previews.';
 
   /** "9:16" → "9:16 (portrait / vertical)" — the agent must not guess the orientation. */
   function aspectLabel(a) {
@@ -315,7 +319,7 @@
         parts.push(block('THUMBNAIL', ['Aspect ratio: ' + aspectLabel(ctx.thumbAspect), 'Reference image media id(s): ' + (ids.join(', ') || 'none')], ctx.thumb.prompt));
       }
     });
-    parts.push('When finished, list the titles you produced.');
+    parts.push(REPLY_RULE);
     return parts.join('\n');
   }
 
@@ -336,7 +340,7 @@
       const ids = resolveIds(ctx, s.refKeys, state);
       parts.push(block(s.key + ' – keyframe', ['Aspect ratio: ' + aspectLabel(ctx.keyframeAspect || ctx.aspect), 'Reference image media id(s): ' + (ids.join(', ') || 'none')], s.keyframePrompt));
     });
-    parts.push('When finished, list the titles you produced.');
+    parts.push(REPLY_RULE);
     return parts.join('\n');
   }
 
@@ -385,15 +389,16 @@
       const start = ((state && state.media) || {})[s.key] || '';
       parts.push(block(s.key + ' – video', ['First frame (start image) media id: ' + (start || 'none — generate from the prompt'), 'Aspect ratio: ' + vAspect, 'Duration: ' + s.duration + ' seconds'], s.videoPrompt));
     });
-    parts.push('When finished, list the titles you produced.');
+    parts.push(REPLY_RULE);
     return parts.join('\n');
   }
 
-  // Số ký tự prompt mà Agent của Flow chép NGUYÊN VĂN được trong MỘT lượt trả lời.
-  // Nhật ký 23/10/2026: tin 1 (~19k ký tự, 6 mục) xong trọn; tin keyframe 5 shot
-  // (~198k, mỗi shot ~40k) chỉ tạo SHOT 01 rồi dừng lượt. Nên mỗi tin chỉ gom tới
-  // ngân sách này; một prompt dài hơn ngân sách vẫn đi nguyên văn, một mục / tin.
-  const AGENT_TURN_CHARS = 30000;
+  // Mỗi bước gửi trong MỘT tin (mọi sheet + bối cảnh + thumbnail · mọi keyframe ·
+  // mọi video). Chẩn đoán 27/10/2026: 6 ảnh xong trong một lượt; người dùng thử
+  // 02/11/2026: một tin ~80.000 ký tự 2 keyframe xong trọn. Agent dừng giữa chừng thì
+  // sidepanel tự điền lại ĐÚNG các mục còn thiếu cho tin kế. 0 = không giới hạn ký
+  // tự; chỉ chia khi đặt "Mục / tin nhắn" (maxCount) hoặc khung chat cắt chữ (maxChars).
+  const AGENT_TURN_CHARS = 0;
 
   function chunk(keys, sizeOf, maxCount, maxChars) {
     const out = [];
@@ -409,14 +414,14 @@
 
   /**
    * Danh sách tin nhắn còn phải gửi (bỏ qua những gì đã có trong state.media).
-   * Thường là 3 tin nhắn (1 sheet+bối cảnh+thumbnail · 2 keyframe · 3 video). Một bước
-   * được chia thêm khi tổng prompt vượt sức Agent một lượt (turnChars, mặc định
-   * AGENT_TURN_CHARS), khi đặt maxCount (số mục / tin) hoặc khi khung chat cắt chữ (maxChars).
+   * Mặc định 3 tin nhắn (1 sheet+bối cảnh+thumbnail · 2 mọi keyframe · 3 mọi video). Một
+   * bước được chia thêm chỉ khi đặt turnChars, maxCount (số shot / tin) hoặc khi khung
+   * chat cắt chữ (maxChars).
    */
   function stages(ctx, state, opts) {
     opts = opts || {};
     const maxCount = opts.maxCount > 0 ? opts.maxCount : Infinity;
-    const turnChars = opts.turnChars > 0 ? opts.turnChars : AGENT_TURN_CHARS;
+    const turnChars = opts.turnChars > 0 ? opts.turnChars : (AGENT_TURN_CHARS > 0 && !(opts.maxCount > 0) ? AGENT_TURN_CHARS : Infinity);
     const maxChars = Math.min(opts.maxChars > 0 ? Math.max(4000, opts.maxChars) : Infinity, turnChars);
     const media = (state && state.media) || {};
     const videos = (state && state.videos) || {};
@@ -429,7 +434,10 @@
       return sh ? sh.keyframePrompt.length : 0;
     };
     const prep = [...ctx.sheets.map((s) => s.key), ...ctx.locs.map((l) => l.key), ...(ctx.thumb ? ['THUMBNAIL'] : [])].filter((k) => !media[k]);
-    chunk(prep, promptOf, maxCount, maxChars).forEach((keys) => out.push({ type: 'prep', keys }));
+    // Sheet/bối cảnh/thumbnail là prompt ngắn (6 mục ~20k đã xong trọn một lượt): luôn
+    // chung một tin; "Mục / tin nhắn" chỉ áp cho keyframe và video của shot.
+    const prepChars = opts.maxChars > 0 ? Math.max(4000, opts.maxChars) : Infinity;
+    chunk(prep, promptOf, Infinity, prepChars).forEach((keys) => out.push({ type: 'prep', keys }));
     const frames = ctx.shots.map((s) => s.key).filter((k) => !media[k]);
     chunk(frames, promptOf, maxCount, maxChars).forEach((keys) => out.push({ type: 'frames', keys }));
     const vids = ctx.shots.map((s) => s.key).filter((k) => !videos[k]);

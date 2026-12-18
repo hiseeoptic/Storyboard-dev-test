@@ -4704,6 +4704,9 @@
     const d = ev.data;
     if (!d || d.source !== 'AF_NET') return;
     afNetSeen = true; // inject.js (MAIN world) is alive on this page
+    // Chẩn đoán Agent: bản ghi lớn (trọn lượt StreamChat, đã che token) → thẳng sang sidepanel,
+    // không đi qua bộ đệm API trace (bộ đệm đó cắt ngắn và lưu vào storage).
+    if (d.kind === 'agentDiag') { notify('AGENT_DIAG', { capture: d.capture || null, event: d.event || null }); return; }
     appendApiTrace(d);
     if (d.via === 'init') { logUI('🔌 Net hook đã cài — đang lắng nghe API Flow. Hãy TẠO 1 video tay để bắt giao thức.', 'info'); return; }
     if (d.kind === 'log') { logUI(d.message || '', 'info'); return; }

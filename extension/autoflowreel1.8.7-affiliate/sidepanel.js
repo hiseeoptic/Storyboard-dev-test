@@ -5236,6 +5236,7 @@ async function agentRunProject() {
   run.videoIds = {}; run.skipped = new Set(); run.msgNo = 0; run.maxChars = AGENT_MAX_CHARS; run.agentReloaded = false;
   const c = run.ctx;
   run.total = agentStageList(run).length;
+  agentDiagNote('plan', { project: run.keys[run.pos], pid: run.pid, total: run.total, stages: agentStageList(run).map((s) => `${s.type}[${s.keys.join(',')}]`), madeAlready: Object.keys(run.state.media || {}) });
   addLog(`🧭 Kế hoạch Agent (${run.total} tin nhắn): ${c.sheets.length} sheet nhân vật, ${c.locs.length} ảnh bối cảnh, ${c.thumb ? '1 thumbnail, ' : ''}${c.shots.length} keyframe, ${c.shots.length} video (${c.videoMode === 'first' ? 'khung đầu = keyframe' : 'tham chiếu keyframe + sheet + bối cảnh'}) · khung ${c.aspect}.`, 'info');
   run.busy = false;
   await agentDeliver();
@@ -5245,7 +5246,7 @@ function agentStageKeysLeft(run, stage) {
   return stage.keys.filter((k) => !run.skipped.has(k) && !(stage.type === 'videos' ? st.videos[k] : st.media[k]));
 }
 function agentStageList(run) {
-  const maxCount = Math.max(0, Number(document.getElementById('nf-agent-batch')?.value) || 0);   // 0 = tự động: gộp tới sức Agent một lượt (AgentPlan.AGENT_TURN_CHARS)
+  const maxCount = Math.max(0, Number(document.getElementById('nf-agent-batch')?.value) || 0);   // 0 = mỗi bước một tin (mọi keyframe / mọi video); >0 = tối đa bấy nhiêu shot / tin
   return window.AgentPlan.stages(run.ctx, run.state, { maxCount, maxChars: run.maxChars });
 }
 function agentNextStage(run) {
@@ -5278,6 +5279,7 @@ async function agentDeliver(onlyRefill) {
   const copied = await agentWriteClipboard(text);
   const filled = await sendToContentAwait({ action: 'AGENT_PREFILL', text }, 20000);
   if (agentRun !== run) return;
+  agentDiagNote('prefill', { stage: stage.type, keys, refill: !!onlyRefill, msgNo: run.msgNo, total: run.total, textLength: text.length, maxChars: run.maxChars || 0, filled: filled ? { success: !!filled.success, length: filled.length || 0, needAgent: !!filled.needAgent } : null });
   if (filled && filled.needAgent) {
     if (!onlyRefill) run.msgNo--;
     return agentNeedAgentMode(run, filled);
@@ -5301,6 +5303,7 @@ async function agentDeliver(onlyRefill) {
 // Flow đang ở chế độ tạo THƯỜNG (Enter = tạo 1 ảnh từ cả khối chữ) → không điền; tải lại
 // trang 1 lần nếu không thấy nút "Agent", rồi nhắc người dùng bật và tự điền khi đã bật.
 async function agentNeedAgentMode(run, info) {
+  agentDiagNote('needAgentMode', { chip: !!(info && info.chip), reloaded: !!run.agentReloaded });
   if (!info.chip && !run.agentReloaded) {
     run.agentReloaded = true;
     addLog('🔄 Flow đang ở chế độ tạo thường và không thấy nút "Agent" — tải lại trang Flow 1 lần để hiện chế độ Agent…', 'warning');
@@ -5328,6 +5331,7 @@ async function agentCheckAdvance() {
     agentSay(`⏳ Tin nhắn ${run.msgNo}: còn chờ ${left.join(', ')}.`, 'quiet');
     return;
   }
+  agentDiagNote('stageDone', { stage: run.stage.type, keys: run.stage.keys });
   run.busy = true;
   agentPersistState(run);
   await new Promise((r) => setTimeout(r, 4000));   // để Agent nói xong lượt hiện tại
@@ -5335,6 +5339,115 @@ async function agentCheckAdvance() {
   run.busy = false;
   run.stage = null;
   await agentDeliver();
+}
+// ── CHẨN ĐOÁN AGENT ── gom (1) mọi lượt StreamChat trang Flow bắt được (tin nhắn gửi đi +
+// phản hồi đầy đủ, đã che token/mã đăng nhập/link ký/email/ảnh base64) và (2) diễn biến
+// của extension (điền tin gì, nhận kết quả nào, lượt kết thúc ra sao) → 1 file JSON để
+// người dùng gửi phân tích. Lưu cả vào storage để đóng/mở lại panel không mất.
+const AGENT_DIAG_MAX_STREAMS = 40;
+const AGENT_DIAG_MAX_EVENTS = 3000;
+let agentDiag = { streams: [], events: [] };
+let agentDiagSaveTimer = null;
+function agentDiagOn() { return document.getElementById('nf-agent-diag')?.checked !== false; }
+function agentDiagPersist() {
+  clearTimeout(agentDiagSaveTimer);
+  agentDiagSaveTimer = setTimeout(() => { try { chrome.storage.local.set({ afAgentDiag: agentDiag }); } catch (e) {} }, 1500);
+  const el = document.getElementById('nf-agent-diag-count');
+  if (el) el.textContent = `(${agentDiag.streams.length} lượt)`;
+}
+function agentDiagNote(type, data) {
+  if (!agentDiagOn()) return;
+  agentDiag.events.push(Object.assign({ at: new Date().toISOString(), type }, data || {}));
+  if (agentDiag.events.length > AGENT_DIAG_MAX_EVENTS) agentDiag.events.splice(0, agentDiag.events.length - AGENT_DIAG_MAX_EVENTS);
+  agentDiagPersist();
+}
+/** Câu trả lời đọc được của Agent: chữ trong khối A2UI (literalString), không phải khung JSON. */
+function agentDiagReadable(texts) {
+  for (let i = texts.length - 1; i >= 0; i--) {
+    const t = String(texts[i] || '');
+    const found = [...t.matchAll(/"literalString"\s*:\s*"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1]).filter((s) => s.length > 20);
+    if (found.length) {
+      try { return JSON.parse('"' + found[found.length - 1] + '"'); } catch (e) { return found[found.length - 1]; }
+    }
+  }
+  const plain = texts.filter((t) => !/^\s*(?:```|[\[{"}])/.test(String(t || '')));
+  return plain.length ? plain[plain.length - 1] : '';
+}
+function agentDiagAddStream(capture) {
+  if (!agentDiagOn() || !capture) return;
+  agentDiag.streams.push(capture);
+  if (agentDiag.streams.length > AGENT_DIAG_MAX_STREAMS) agentDiag.streams.splice(0, agentDiag.streams.length - AGENT_DIAG_MAX_STREAMS);
+  agentDiagPersist();
+  const p = capture.parsed || {};
+  const calls = Array.isArray(p.toolCalls) ? p.toolCalls : [];
+  // Mỗi mục xuất hiện 2 lần: lệnh tạo (có prompt) rồi kết quả (có media_id).
+  const tools = calls.filter((c) => c.prompt_length > 0).reduce((acc, c) => { acc[c.tool] = (acc[c.tool] || 0) + 1; return acc; }, {});
+  const done = calls.filter((c) => c.media_id).length;
+  const toolText = Object.keys(tools).map((t) => `${t}×${tools[t]}`).join(', ') + (done ? ` (${done} có kết quả)` : '') || 'không có lệnh tạo';
+  const errors = Array.isArray(p.errors) ? p.errors.length : 0;
+  const said = agentDiagReadable(Array.isArray(p.texts) ? p.texts : []);
+  addLog(`🔬 Chẩn đoán lượt Agent #${capture.seq}: HTTP ${capture.status || '—'} · ${Math.round((capture.ms || 0) / 1000)}s · gửi ${capture.request ? capture.request.size : 0} ký tự · ${toolText}${errors ? ` · ${errors} ô lỗi` : ''}${capture.error ? ` · lỗi mạng: ${capture.error}` : ''}${said ? ` · Agent nói: "${String(said).slice(0, 160)}"` : ''}`, errors || capture.error || !capture.ok ? 'warning' : 'info');
+}
+function agentDiagBundle() {
+  let project = null;
+  try {
+    const c = (agentRun && agentRun.ctx) || (nanoManifest && nanoQueue.length ? agentBuildCtx() : null);
+    if (c) project = {
+      title: c.title || '', aspect: c.aspect, keyframeAspect: c.keyframeAspect, videoMode: c.videoMode,
+      sheets: c.sheets.map((s) => ({ key: s.key, promptLength: s.prompt.length })),
+      locations: c.locs.map((l) => ({ key: l.key, promptLength: l.prompt.length })),
+      thumbnailPromptLength: c.thumb ? c.thumb.prompt.length : 0,
+      shots: c.shots.map((s) => ({ key: s.key, keyframeLength: s.keyframePrompt.length, videoLength: s.videoPrompt.length })),
+    };
+  } catch (e) {}
+  let plan = null;
+  try { if (agentRun && agentRun.ctx && agentRun.state) plan = agentStageList(agentRun).map((s) => ({ type: s.type, keys: s.keys })); } catch (e) {}
+  const log = (document.getElementById('log-container')?.innerText || '').split('\n').slice(-800).join('\n')
+    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '<email>');
+  return {
+    kind: 'autoflow-agent-diagnostics',
+    version: chrome.runtime.getManifest().version,
+    createdAt: new Date().toISOString(),
+    userAgent: navigator.userAgent,
+    settings: {
+      itemsPerMessage: Number(document.getElementById('nf-agent-batch')?.value) || 0,
+      turnChars: (Number(document.getElementById('nf-agent-batch')?.value) || 0) > 0 ? null : (window.AgentPlan ? window.AgentPlan.AGENT_TURN_CHARS : null),
+      videoMode: agentVideoMode(),
+      autoRefills: AGENT_AUTO_REFILLS,
+      watch: !!document.getElementById('nf-agent-watch')?.checked,
+    },
+    run: agentRun ? {
+      pos: agentRun.pos, keys: agentRun.keys, msgNo: agentRun.msgNo, total: agentRun.total, maxChars: agentRun.maxChars,
+      stage: agentRun.stage ? { type: agentRun.stage.type, keys: agentRun.stage.keys } : null,
+      made: agentRun.state ? Object.keys(agentRun.state.media || {}) : [],
+      videos: agentRun.state ? Object.keys(agentRun.state.videos || {}) : [],
+      skipped: [...(agentRun.skipped || [])],
+    } : null,
+    project, plan,
+    events: agentDiag.events,
+    streams: agentDiag.streams,
+    log,
+  };
+}
+async function agentDiagDownload() {
+  const bundle = agentDiagBundle();
+  const json = JSON.stringify(bundle, null, 1);
+  const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
+  const filename = `autoflow-chan-doan-agent-${stamp}.json`;
+  const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+  try {
+    await new Promise((resolve, reject) => chrome.downloads.download({ url, filename, saveAs: true }, (id) => (chrome.runtime.lastError ? reject(chrome.runtime.lastError) : resolve(id))));
+  } catch (e) {
+    const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove();
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 120000);
+  addLog(`⬇️ Đã xuất file chẩn đoán Agent: ${bundle.streams.length} lượt StreamChat, ${bundle.events.length} sự kiện, ${Math.round(json.length / 1024)} KB → ${filename}. Gửi file này để phân tích (token/mã đăng nhập đã được che).`, 'success');
+}
+function agentDiagClear() {
+  if (!confirm('Xoá toàn bộ dữ liệu chẩn đoán Agent đã ghi?')) return;
+  agentDiag = { streams: [], events: [] };
+  agentDiagPersist();
+  addLog('🗑️ Đã xoá dữ liệu chẩn đoán Agent — bắt đầu ghi lại từ đầu.', 'info');
 }
 function agentExpectedPrompt(ctx, key, kind) {
   if (kind === 'video') { const s = ctx.shots.find((x) => x.key === key); return s ? s.videoPrompt : ''; }
@@ -5352,9 +5465,10 @@ function agentOnResult(m) {
     const ids = [m.startId, ...(Array.isArray(m.refIds) ? m.refIds : [])].filter(Boolean);
     key = Object.keys(run.state.media).find((k) => /^SHOT /.test(k) && ids.includes(run.state.media[k])) || '';
   }
-  if (!key) return;
-  if (/fail|error/i.test(m.status || '')) { addLog(`⚠️ Agent báo lỗi khi tạo ${key} — bấm "Điền lại tin nhắn hiện tại" để tạo lại mục còn thiếu.`, 'warning'); return; }
+  if (!key) { agentDiagNote('resultUnmatched', { mediaKind: m.mediaKind, mediaId: String(m.mediaId).slice(0, 12), name: m.name || '', status: m.status || '', promptLength: String(m.prompt || '').length, promptHead: String(m.prompt || '').slice(0, 120) }); return; }
+  if (/fail|error/i.test(m.status || '')) { agentDiagNote('resultFailed', { key, mediaKind: m.mediaKind, status: m.status }); addLog(`⚠️ Agent báo lỗi khi tạo ${key} — bấm "Điền lại tin nhắn hiện tại" để tạo lại mục còn thiếu.`, 'warning'); return; }
   const fid = window.AgentPlan.fidelity(agentExpectedPrompt(run.ctx, key, m.mediaKind), m.prompt);
+  agentDiagNote('result', { key, mediaKind: m.mediaKind, mediaId: String(m.mediaId).slice(0, 12), status: m.status || '', fidelity: Math.round(fid * 100) / 100, promptLength: String(m.prompt || '').length });
   if (m.mediaKind === 'video') {
     if (run.videoIds[m.mediaId]) return;
     run.videoIds[m.mediaId] = key;
@@ -5382,10 +5496,14 @@ function agentOnVideoDone(mediaId, ok) {
 const AGENT_TURN_SETTLE_MS = 15000;   // chờ kết quả cuối của lượt về hết rồi mới xét
 const AGENT_AUTO_REFILLS = 3;         // tối đa 3 lần tự điền lại cho 1 bước (mục bị Flow từ chối mãi → bỏ qua)
 function agentOnTurnStart() {
+  agentDiagNote('turnStart', { stage: agentRun && agentRun.stage ? agentRun.stage.type : '' });
   const run = agentRun; if (!run) return;
   run.turnSeq = (run.turnSeq || 0) + 1;
 }
 function agentOnTurnEnd(permission) {
+  let missingNow = [];
+  try { if (agentRun && agentRun.stage && agentRun.state) missingNow = agentStageKeysLeft(agentRun, agentRun.stage); } catch (e) {}
+  agentDiagNote('turnEnd', { permission, stage: agentRun && agentRun.stage ? agentRun.stage.type : '', missing: missingNow });
   const run = agentRun; if (!run || !run.stage) return;
   const stage = run.stage;
   const seq = run.turnSeq = (run.turnSeq || 0) + 1;
@@ -5394,11 +5512,14 @@ function agentOnTurnEnd(permission) {
     if (agentRun !== run || run.busy || run.stage !== stage || run.turnSeq !== seq) return;
     const sent = new Set(Object.values(run.videoIds || {}));
     const missing = agentStageKeysLeft(run, stage).filter((k) => stage.type !== 'videos' || !sent.has(k));
+    agentDiagNote('turnSettled', { stage: stage.type, missing, autoRefills: stage.autoRefills || 0 });
     if (!missing.length) return;
-    if (stage.type === 'videos') {
-      agentSay(`⚠️ Agent đã dừng lượt nhưng chưa gửi video cho ${missing.join(', ')} — bấm "Điền lại tin nhắn hiện tại" để gửi tiếp các mục còn thiếu.`, 'warning');
-      return;
-    }
+    // Video: chỉ những mục CHƯA có lệnh tạo nào trong lượt (sent loại các mục đã gửi
+    // lệnh) — gửi lại không tạo trùng, nên tự điền lại như ảnh.
+    // Lượt vừa rồi có làm thêm mục nào thì không tính là lần hỏng: cả bước trong một
+    // tin có thể cần vài tin bù khi Agent dừng sớm. Chỉ dừng khi nhiều lượt liền không tiến.
+    if (stage.lastMissing !== undefined && missing.length < stage.lastMissing) stage.autoRefills = 0;
+    stage.lastMissing = missing.length;
     stage.autoRefills = (stage.autoRefills || 0) + 1;
     if (stage.autoRefills > AGENT_AUTO_REFILLS) {
       agentSay(`⚠️ Agent vẫn chưa tạo ${missing.join(', ')} sau ${AGENT_AUTO_REFILLS} lần gửi lại — xem Agent báo lỗi gì; bấm "⏭️ Bỏ qua bước này" nếu muốn đi tiếp.`, 'warning');
@@ -5412,6 +5533,7 @@ function agentSkipStage() {
   const run = agentRun; if (!run || !run.stage) return;
   const left = agentStageKeysLeft(run, run.stage);
   left.forEach((k) => run.skipped.add(k));
+  agentDiagNote('skip', { stage: run.stage.type, keys: left });
   addLog(`⏭️ Bỏ qua: ${left.join(', ') || '(không còn mục nào)'} — sang tin nhắn kế.`, 'warning');
   run.stage = null; run.busy = false;
   agentDeliver();
@@ -5440,15 +5562,22 @@ function initAgentMode() {
   const images = document.getElementById('nf-agent-images');
   const vmode = document.getElementById('nf-agent-vmode');
   const bell = document.getElementById('nf-agent-bell');
-  chrome.storage.local.get(['afAgentWatch', 'afAgentOpts'], (v) => {
+  const diag = document.getElementById('nf-agent-diag');
+  chrome.storage.local.get(['afAgentWatch', 'afAgentOpts', 'afAgentDiag'], (v) => {
+    const saved = v && v.afAgentDiag;
+    if (saved && Array.isArray(saved.streams) && Array.isArray(saved.events)) { agentDiag = saved; agentDiagPersist(); }
     const cfg = (v && v.afAgentWatch) || {};
     if (watch) watch.checked = !!cfg.on;
     if (images) images.checked = !!cfg.images;
     const o = (v && v.afAgentOpts) || {};
     if (vmode && o.videoMode) vmode.value = o.videoMode === 'first' ? 'first' : 'refs';
     if (bell && o.bell === false) bell.checked = false;
+    if (diag && o.diag === false) diag.checked = false;
   });
-  const saveOpts = () => chrome.storage.local.set({ afAgentOpts: { videoMode: agentVideoMode(), bell: !bell || bell.checked } });
+  const saveOpts = () => chrome.storage.local.set({ afAgentOpts: { videoMode: agentVideoMode(), bell: !bell || bell.checked, diag: !diag || diag.checked } });
+  diag?.addEventListener('change', saveOpts);
+  document.getElementById('btn-nf-agent-diag-dl')?.addEventListener('click', agentDiagDownload);
+  document.getElementById('btn-nf-agent-diag-clear')?.addEventListener('click', agentDiagClear);
   vmode?.addEventListener('change', saveOpts);
   bell?.addEventListener('change', () => { saveOpts(); if (bell.checked) agentChime(); });
   // Bấm thông báo "tới lượt bạn" → về tab Flow, con trỏ đặt sẵn ở khung chat / nút Approve.
@@ -5470,10 +5599,16 @@ function initAgentMode() {
       agentSay('🙋 Agent đang xin phép — nút Approve đã được chọn sẵn, nhấn Enter trên tab Flow.', 'quiet');
       agentAlert('approve', 'AutoFlow: Agent xin phép tạo video', 'Bấm vào đây rồi nhấn Enter để Approve (nút đã được chọn sẵn).');
     }
+    if (m.type === 'AGENT_DIAG') {
+      if (m.capture) agentDiagAddStream(m.capture);
+      if (m.event) { const { type, ...rest } = m.event; agentDiagNote('page:' + (type || 'event'), rest); }
+    }
+    if (m.type === 'AGENT_EVENT' && m.event === 'permission') agentDiagNote('permission', {});
     if (m.type === 'AGENT_RESULT') agentOnResult(m);
     if (m.type === 'AGENT_EVENT' && m.event === 'turnStart') agentOnTurnStart();
     if (m.type === 'AGENT_EVENT' && m.event === 'turnEnd') agentOnTurnEnd(!!m.permission);
     if (m.type === 'AGENT_MEDIA_SAVED') {
+      agentDiagNote('mediaSaved', { ok: !!m.ok, mediaKind: m.mediaKind, name: m.name || '' });
       agentSay(m.ok ? `⬇️ Đã tải ${m.name}` : `❌ Tải lỗi: ${m.name}`, 'quiet');
       if (m.mediaKind === 'video') agentOnVideoDone(m.mediaId, !!m.ok);
     }

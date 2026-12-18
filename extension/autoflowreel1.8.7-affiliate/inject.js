@@ -138,10 +138,18 @@
         post({ via: 'fetch', url, method, headers, body, bodyType, kind: _kind });
       }
     } catch (e) {}
+    let _diagBody = null;
+    try { if (AGENT_STREAM_RE.test(_url)) _diagBody = diagReadBody(input, init); } catch (e) {}
     const p = origFetch.apply(this, arguments);
     if (AGENT_STREAM_RE.test(_url)) {
+      const t0 = Date.now();
       try { agentTurnStart(); } catch (e) {}
-      try { p.then((r) => r.clone().text()).then((t) => agentOnStream(t)).catch(() => {}); } catch (e) {}
+      try {
+        p.then((r) => r.clone().text().then((t) => {
+          try { agentOnStream(t); } catch (e) {}
+          diagStream({ url: _url, status: r.status, ok: r.ok, ms: Date.now() - t0, body: _diagBody, text: t });
+        })).catch((e) => diagStream({ url: _url, status: 0, ok: false, ms: Date.now() - t0, body: _diagBody, text: '', error: String((e && e.message) || e) }));
+      } catch (e) {}
     }
     if (_trace || _kind) {
       try {
@@ -168,7 +176,15 @@
     try {
       if (AGENT_STREAM_RE.test(String(this.__afU || ''))) {
         try { agentTurnStart(); } catch (e) {}
-        this.addEventListener('load', () => { try { agentOnStream(this.responseText); } catch (e) {} });
+        const xhr = this, t0 = Date.now();
+        let bodyP = null;
+        try { bodyP = diagReadBody(null, { body }); } catch (e) {}
+        const respText = () => { try { return typeof xhr.responseText === 'string' ? xhr.responseText : ''; } catch (e) { return ''; } };
+        this.addEventListener('load', () => {
+          try { agentOnStream(this.responseText); } catch (e) {}
+          diagStream({ url: String(xhr.__afU || ''), status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, ms: Date.now() - t0, body: bodyP, text: respText() });
+        });
+        this.addEventListener('error', () => diagStream({ url: String(xhr.__afU || ''), status: 0, ok: false, ms: Date.now() - t0, body: bodyP, text: '', error: 'network error' }));
       }
       if (interesting(this.__afU)) grabAuth(this.__afH || {});
       const trace = shouldTraceRequest(this.__afU, this.__afM || 'GET');
@@ -721,6 +737,107 @@
     // trừ khi Agent đang chờ Approve — video sẽ tới ở lượt sau.
     post({ via: 'agentEvent', kind: 'agentEvent', event: 'turnEnd', permission });
   }
+  // ── CHẨN ĐOÁN AGENT ── ghi TRỌN mỗi lượt StreamChat (tin nhắn gửi đi + phản hồi) cùng
+  // bản tóm tắt: lệnh tạo ảnh/video, chữ Agent trả lời, ô lỗi Flow trả về. Mọi chuỗi
+  // được che trước khi rời trang: token đăng nhập, mã chống giả mạo "at", token
+  // reCAPTCHA / chuỗi mã dài, phần ký của link media, email, ảnh base64. Không ghi
+  // header hay cookie. Sidepanel gom lại thành file JSON để người dùng gửi phân tích.
+  let diagSeq = 0;
+  function diagRedact(s) {
+    return String(s == null ? '' : s)
+      .replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, (m) => '<data-uri ' + m.length + ' ký tự>')
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer <đã-che>')
+      .replace(/ya29\.[A-Za-z0-9._-]+/g, '<oauth-đã-che>')
+      .replace(/(https?:\/\/[^\s"'?\\]+)\?[^\s"']*/g, '$1?<query-đã-che>')
+      .replace(/(^|&|\\u0026)at=[^&\s"\\]+/g, '$1at=<đã-che>')
+      .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '<email>')
+      .replace(/[A-Za-z0-9+/_=-]{160,}/g, (m) => '<mã-dài ' + m.length + ' ký tự>');
+  }
+  function diagCap(s, n) { return s.length > n ? s.slice(0, n) + '…<cắt ' + (s.length - n) + ' ký tự>' : s; }
+  function diagPath(url) { return String(url || '').split('?')[0].replace(/^https?:\/\/[^/]+/, ''); }
+  // Đọc thân request TRƯỚC khi fetch gốc dùng nó (Request phải clone trước).
+  function diagReadBody(input, init) {
+    const b = init && init.body;
+    if (b != null) {
+      if (typeof b === 'string') return Promise.resolve({ type: 'string', text: b });
+      if (typeof URLSearchParams !== 'undefined' && b instanceof URLSearchParams) return Promise.resolve({ type: 'URLSearchParams', text: b.toString() });
+      if (typeof Blob !== 'undefined' && b instanceof Blob) return b.text().then((text) => ({ type: 'Blob', text })).catch(() => ({ type: 'Blob', text: '' }));
+      if (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) { try { return Promise.resolve({ type: 'binary', text: new TextDecoder().decode(b) }); } catch (e) { return Promise.resolve({ type: 'binary', text: '' }); } }
+      if (typeof FormData !== 'undefined' && b instanceof FormData) { const o = []; b.forEach((v, k) => o.push(k + '=' + (typeof v === 'string' ? v : '<file>'))); return Promise.resolve({ type: 'FormData', text: o.join('&') }); }
+      return Promise.resolve({ type: (b.constructor && b.constructor.name) || typeof b, text: '' });
+    }
+    if (input && typeof input === 'object' && typeof input.clone === 'function') {
+      return input.clone().text().then((text) => ({ type: 'Request', text })).catch(() => ({ type: 'Request', text: '' }));
+    }
+    return Promise.resolve({ type: 'none', text: '' });
+  }
+  // Chữ Agent trả lời: chuỗi có khoảng trắng, không phải JSON/link, không phải prompt của lệnh tạo.
+  function diagCollectTexts(node, out, skip) {
+    if (out.length >= 80) return;
+    if (typeof node === 'string') {
+      const s = node.trim();
+      if (/^[{[]/.test(s)) { try { diagCollectTexts(JSON.parse(s), out, skip); } catch (e) {} return; }
+      if (s.length >= 20 && s.length <= 6000 && /\s/.test(s) && !/^https?:/.test(s) && !skip.has(node)) {
+        const t = diagRedact(s).slice(0, 3000);
+        if (!out.includes(t)) out.push(t);
+      }
+      return;
+    }
+    if (Array.isArray(node)) { for (const x of node) diagCollectTexts(x, out, skip); return; }
+    if (node && typeof node === 'object') for (const k of Object.keys(node)) diagCollectTexts(node[k], out, skip);
+  }
+  function diagSummarize(text) {
+    const out = { chunks: 0, rpcids: [], errors: [], toolCalls: [], texts: [] };
+    let rows = [];
+    try { rows = fbParse(text); } catch (e) { out.parseError = String((e && e.message) || e); return out; }
+    out.chunks = rows.length;
+    const prompts = new Set();
+    for (const r of rows) {
+      if (r.rpcid && !out.rpcids.includes(r.rpcid)) out.rpcids.push(r.rpcid);
+      if (r.data == null) { out.errors.push({ rpcid: r.rpcid, error: diagRedact(JSON.stringify(r.error)).slice(0, 2000) }); continue; }
+      const calls = [];
+      try { agentFindToolCalls(r.data, calls); } catch (e) {}
+      for (const c of calls) {
+        const kv = c.kv || {};
+        const prompt = typeof kv.prompt === 'string' ? kv.prompt : '';
+        if (prompt) prompts.add(prompt);
+        const call = {
+          tool: c.tool, keys: Object.keys(kv), placeholder: c.ref || kv.placeholder_frontend_id || '',
+          media_id: kv.media_id || '', display_name: kv.display_name || '', aspect_ratio: kv.aspect_ratio || '',
+          model: kv.model_usage_key || '', start_image: kv.start_image_media_id || kv.first_frame_media_id || '',
+          reference_count: Array.isArray(kv.reference_image_media_ids) ? kv.reference_image_media_ids.length : 0,
+          prompt_length: prompt.length, prompt_head: diagRedact(prompt.slice(0, 160)),
+        };
+        for (const k of Object.keys(kv)) {
+          if (/error|reason|fail|safety|block|filter|status|message|policy|limit|quota/i.test(k)) {
+            call[k] = diagRedact(typeof kv[k] === 'string' ? kv[k] : JSON.stringify(kv[k])).slice(0, 800);
+          }
+        }
+        out.toolCalls.push(call);
+      }
+    }
+    for (const r of rows) if (r.data != null) diagCollectTexts(r.data, out.texts, prompts);
+    return out;
+  }
+  async function diagStream(rec) {
+    try {
+      const seq = ++diagSeq;
+      let req = { type: 'none', text: '' };
+      try { req = (await rec.body) || req; } catch (e) {}
+      const text = String(rec.text || '');
+      post({ via: 'agentDiag', kind: 'agentDiag', capture: {
+        seq, at: new Date().toISOString(), url: diagPath(rec.url), status: rec.status, ok: !!rec.ok, ms: rec.ms, error: rec.error || '',
+        request: { type: req.type, size: String(req.text || '').length, text: diagCap(diagRedact(req.text), 400000) },
+        response: { size: text.length, text: diagCap(diagRedact(text), 1500000) },
+        parsed: diagSummarize(text),
+      } });
+    } catch (e) {
+      diagEvent('diagError', { message: String((e && e.message) || e) });
+    }
+  }
+  function diagEvent(type, data) {
+    post({ via: 'agentDiag', kind: 'agentDiag', event: Object.assign({ type, at: new Date().toISOString() }, data || {}) });
+  }
   function agentTurnStart() {
     if (!agent.on) return;
     post({ via: 'agentEvent', kind: 'agentEvent', event: 'turnStart' });
@@ -744,10 +861,14 @@
         const url = fbFindUrl(data, m.kind);
         if (url) {
           m.url = url; m.done = true;
+          diagEvent('mediaReady', { mediaId: id, mediaKind: m.kind, shot: m.shot, tries: m.tries });
           post({ via: 'agentMedia', kind: 'agentMedia', mediaId: id, mediaKind: m.kind, shot: m.shot, thumb: !!m.thumb, name: m.name, prompt: m.prompt.slice(0, 200), pid: m.pid, url });
         }
-      } catch (e) { /* NOT_FOUND khi chưa ghi xong → vòng sau */ }
-      if (!m.done && m.tries > 120) { m.done = true; post({ via: 'agentEvent', kind: 'agentEvent', event: 'timeout', mediaId: id, mediaKind: m.kind, text: `⌛ Agent: hết thời gian chờ ${m.kind} ${m.shot ? 'SHOT ' + m.shot : id.slice(0, 8)}.` }); }
+      } catch (e) {
+        // NOT_FOUND khi chưa ghi xong → vòng sau. Chẩn đoán giữ lỗi đầu tiên và mỗi 30 lần thử.
+        if (m.tries === 1 || m.tries % 30 === 0) diagEvent('pollError', { mediaId: id, mediaKind: m.kind, shot: m.shot, tries: m.tries, message: diagRedact(String((e && e.message) || e)).slice(0, 600) });
+      }
+      if (!m.done && m.tries > 120) { m.done = true; diagEvent('mediaTimeout', { mediaId: id, mediaKind: m.kind, shot: m.shot }); post({ via: 'agentEvent', kind: 'agentEvent', event: 'timeout', mediaId: id, mediaKind: m.kind, text: `⌛ Agent: hết thời gian chờ ${m.kind} ${m.shot ? 'SHOT ' + m.shot : id.slice(0, 8)}.` }); }
     }
     if (Array.from(agent.media.values()).some((m) => !m.done && want(m))) agentSchedulePoll(10000);
   }

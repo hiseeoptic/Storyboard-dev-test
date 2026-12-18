@@ -687,11 +687,16 @@
                 <option value="refs">Tham chiếu: keyframe + sheet + bối cảnh</option>
                 <option value="first">Khung đầu = keyframe</option>
               </select>
-              <span class="setup-desc" title="0 = tự động: gộp tối đa những gì Agent làm hết trong một lượt (~30.000 ký tự prompt)">Mục / tin nhắn:</span>
-              <input type="number" id="nf-agent-batch" min="0" max="99" value="0" style="width:52px;" title="0 = tự động: gộp tối đa những gì Agent làm hết trong một lượt (~30.000 ký tự prompt)">
+              <span class="setup-desc" title="0 = mỗi bước một tin: mọi sheet + bối cảnh + thumbnail, rồi mọi keyframe, rồi mọi video. Đặt số (vd 3) = tối đa bấy nhiêu shot mỗi tin. Agent dừng giữa chừng thì extension tự điền lại phần còn thiếu">Mục / tin nhắn:</span>
+              <input type="number" id="nf-agent-batch" min="0" max="99" value="0" style="width:52px;" title="0 = mỗi bước một tin: mọi sheet + bối cảnh + thumbnail, rồi mọi keyframe, rồi mọi video. Đặt số (vd 3) = tối đa bấy nhiêu shot mỗi tin. Agent dừng giữa chừng thì extension tự điền lại phần còn thiếu">
               <button class="btn-sm btn-outline" id="btn-nf-agent-refs">📤 Nạp ảnh vào Flow</button>
               <button class="btn-sm btn-outline" id="btn-nf-agent-copy">📋 <span id="nf-agent-copy-label">Bắt đầu (dự án đang mở)</span></button>
               <button class="btn-sm btn-outline" id="btn-nf-agent-skip" style="display:none;" title="Bỏ qua các mục Agent chưa tạo được và sang tin nhắn kế">⏭️ Bỏ qua bước này</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:6px;">
+              <label class="setup-desc" title="Ghi lại trọn mỗi lượt trao đổi với Agent (tin nhắn gửi đi + phản hồi của Flow, đã che token/mã đăng nhập) để gửi phân tích lỗi. Giữ side panel mở khi chạy."><input type="checkbox" id="nf-agent-diag" checked> 🔬 Ghi chẩn đoán Agent</label>
+              <button class="btn-sm btn-outline" id="btn-nf-agent-diag-dl" title="Tải file JSON chẩn đoán để gửi phân tích">⬇️ Tải file chẩn đoán <span id="nf-agent-diag-count"></span></button>
+              <button class="btn-sm btn-outline" id="btn-nf-agent-diag-clear" title="Xoá dữ liệu chẩn đoán đã ghi">🗑️ Xoá chẩn đoán</button>
             </div>
             <p id="nf-agent-status" class="setup-desc" style="margin:4px 0 0;"></p>
           </div>

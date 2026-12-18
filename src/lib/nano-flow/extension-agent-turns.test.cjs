@@ -41,20 +41,19 @@ test("short prompts still go out as the usual three messages", () => {
   assert.deepEqual(countBy(AgentPlan.stages(ctx, {}, {})), { prep: 1, frames: 1, videos: 1 });
 });
 
-test("a step bigger than one agent turn is split so the agent can finish every item", () => {
-  // Log 23/10/2026: five ~40k-character keyframes in one message → the agent made SHOT 01 and stopped.
+test("by default each step goes in one message; an explicit turn budget still splits it", () => {
+  // v1.8.19: one ~80k-character message with 2 keyframes finished in one turn (02/11/2026),
+  // so the default is one message per step. The side panel refills whatever the agent misses.
   const ctx = agentContext(5, 40000);
-  const stages = AgentPlan.stages(ctx, {}, {});
+  assert.equal(AgentPlan.AGENT_TURN_CHARS, 0);
+  assert.deepEqual(countBy(AgentPlan.stages(ctx, {}, {})), { prep: 1, frames: 1, videos: 1 });
+  // An explicit budget splits big steps, one long prompt per message, nothing cut.
+  const stages = AgentPlan.stages(ctx, {}, { turnChars: 30000 });
   assert.deepEqual(countBy(stages), { prep: 1, frames: 5, videos: 5 });
-  for (const stage of stages.filter((s) => s.type !== "prep")) {
-    const size = stage.keys.reduce((n, k) => n + ctx.shots.find((s) => s.key === k)[stage.type === "frames" ? "keyframePrompt" : "videoPrompt"].length, 0);
-    assert.ok(stage.keys.length === 1 || size <= AgentPlan.AGENT_TURN_CHARS, `${stage.type} ${stage.keys.join(",")}`);
-  }
-  // Nothing is cut: the whole prompt still travels verbatim.
   const message = AgentPlan.messageFor(ctx, stages.find((s) => s.type === "frames"), {});
   assert.ok(message.includes(ctx.shots[0].keyframePrompt));
-  // Mid-size prompts share a message up to the budget.
-  assert.deepEqual(countBy(AgentPlan.stages(agentContext(6, 12000), {}, {})), { prep: 1, frames: 3, videos: 3 });
+  // Mid-size prompts share a message up to that budget.
+  assert.deepEqual(countBy(AgentPlan.stages(agentContext(6, 12000), {}, { turnChars: 30000 })), { prep: 1, frames: 3, videos: 3 });
 });
 
 test("the creator's items-per-message setting and the chat-box limit still apply", () => {
