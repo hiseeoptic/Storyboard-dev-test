@@ -1433,13 +1433,22 @@ function bindEvents() {
   });
 
   // Controls
-  document.getElementById('btn-start').addEventListener('click', () => {
+  document.getElementById('btn-start').addEventListener('click', async () => {
     // Đã nạp manifest Nano Flow → nút "Bắt đầu" chạy pipeline Nano (ảnh→video),
     // không cần prompt hàng đợi thường. Muốn dùng luồng thường: bấm 🗑️ Xóa manifest.
-    if (nanoQueue.length) { runNanoPipeline(); return; }
+    if (nanoQueue.length) {
+      // v1.8.20 — Flow mới (flow.google.com) không nhận lệnh tạo do extension tự gửi
+      //   (PERMISSION_DENIED) → chạy dự án đang mở bằng 🤖 Chế độ Agent.
+      if (await isNewFlowTabOpen()) { startNanoOnNewFlow(); return; }
+      runNanoPipeline(); return;
+    }
     startQueue();
   });
-  document.getElementById('btn-start-all-projects')?.addEventListener('click', startAllProjectsBackground);
+  document.getElementById('btn-start-all-projects')?.addEventListener('click', async () => {
+    // v1.8.20 — trên Flow mới, "N dự án" chạy mọi dự án Nano bằng Agent (như ⏩ Chạy tất cả dự án).
+    if (await isNewFlowTabOpen()) { startAllOnNewFlow(); return; }
+    startAllProjectsBackground();
+  });
   document.getElementById('btn-pause').addEventListener('click', pauseQueue);
   document.getElementById('btn-resume').addEventListener('click', resumeQueue);
   document.getElementById('btn-stop').addEventListener('click', stopQueue);
@@ -2575,6 +2584,30 @@ function sendToContentAwait(data, timeoutMs = 0) {
 function projectIdFromUrl(url) {
   const m = /\/project\/([0-9a-fA-F-]{36}|[A-Za-z0-9_-]+)/.exec(String(url || ''));
   return m ? m[1] : '';
+}
+
+// ── v1.8.20: Flow mới (flow.google.com) chỉ tạo được qua Agent của Flow ──
+async function isNewFlowTabOpen() {
+  try { return /^https:\/\/flow\.google\.com\//.test(await currentFlowTabUrl()); } catch (e) { return false; }
+}
+function startNanoOnNewFlow() {
+  document.querySelector('.tab-btn[data-tab="log"]')?.click();
+  addLog('🤖 Flow mới (flow.google.com) không nhận lệnh tạo do extension tự gửi — chạy dự án này bằng Chế độ Agent: extension điền sẵn từng tin nhắn, tới lượt bạn thì chuông kêu, chỉ cần nhấn Enter.', 'info');
+  copyAgentInstruction();
+}
+async function startAllOnNewFlow() {
+  const all = (await chrome.storage.local.get(['afProjects'])).afProjects || {};
+  let hasNano = false;
+  for (let i = 1; i <= PROJECT_COUNT; i++) {
+    const nano = all[String(i)] && all[String(i)].nano;
+    if (nano && nano.manifest && Array.isArray(nano.queue) && nano.queue.length) { hasNano = true; break; }
+  }
+  if (!hasNano && !nanoQueue.length) {
+    document.querySelector('.tab-btn[data-tab="log"]')?.click();
+    addLog('⚠️ Flow mới chỉ tạo được qua Agent, mà Agent chạy theo manifest Nano Flow. Nạp manifest (file .nanoflow.json từ app Storyboard) cho từng dự án rồi bấm lại.', 'warning');
+    return;
+  }
+  runAllNanoProjects();
 }
 
 async function currentFlowTabUrl() {

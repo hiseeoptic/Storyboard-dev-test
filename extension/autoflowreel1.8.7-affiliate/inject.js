@@ -467,6 +467,14 @@
         fbSafetyHold = true;
         gAuthRejected = true; // để các vòng lặp tạo ảnh/video dừng ngay
         fbExplainCaptchaError(err);
+      } else if (opts.captcha && err.fbCode === 7 && !fbSafetyHold) {
+        // v1.8.20 — PERMISSION_DENIED cho lệnh có reCAPTCHA = Flow mới không nhận lệnh
+        // tạo do extension tự gửi (log 18/12/2026: sheet nhân vật ogiZ0b). Gửi tiếp chỉ
+        // nhận thêm lỗi và có thể bị gắn cờ tài khoản → dừng cả lượt, chỉ cách dùng Agent.
+        fbSafetyHold = true;
+        gAuthRejected = true;
+        post({ via: 'log', kind: 'log', message: `🛑 Flow từ chối lệnh tạo do extension gửi (${rpcid} · PERMISSION_DENIED). Đã DỪNG lượt chạy để bảo vệ tài khoản. Trên flow.google.com hãy chạy bằng 🤖 Chế độ Agent (nút ▶ Bắt đầu của bản 1.8.20 tự chuyển sang Agent). F5 trang Flow trước khi chạy lại.` });
+        post({ via: 'log', kind: 'log', message: `   Chi tiết lỗi Flow: ${diagRedact(err.fbRaw || '').slice(0, 400)}` });
       }
       throw err;
     }
@@ -1218,7 +1226,7 @@
 
   function scrubBodyForLog(body) {
     try { return JSON.stringify(scrubJsonForLog(JSON.parse(body || '{}'), ''), null, 2).slice(0, 5000); }
-    catch (e) { return String(body || '').slice(0, 2000); }
+    catch (e) { return diagRedact(String(body || '')).slice(0, 2000); }
   }
 
   function replaceRecaptchaToken(value, token, insideRecaptcha) {

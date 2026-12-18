@@ -141,17 +141,26 @@ function bgRequestBody(details) {
   return { body: '', bodyType: 'unknown' };
 }
 
+// v1.8.20 — Flow mới gửi lệnh dạng form "f.req=…&at=…": "at" là mã phiên đi kèm
+//   đăng nhập, còn f.req chứa token reCAPTCHA. Che cả hai trước khi trace rời máy.
+function bgRedactText(s) {
+  return String(s == null ? '' : s)
+    .replace(/(^|&|\\u0026)at=[^&\s"\\]+/g, '$1at=***ĐÃ CHE***')
+    .replace(/[A-Za-z0-9+/_=-]{160,}/g, (m) => `[mã dài ${m.length} ký tự]`);
+}
+
 function bgRedactValue(value) {
+  if (typeof value === 'string') return bgRedactText(value);
   if (Array.isArray(value)) return value.map(bgRedactValue);
   if (!value || typeof value !== 'object') return value;
   const out = {};
   for (const key of Object.keys(value)) {
     const lk = key.toLowerCase();
     const v = value[key];
-    if (/authorization|cookie|token|secret|sapisid|imagebytes|bytes|base64|dataurl|imagedata/.test(lk)) {
+    if (/authorization|cookie|token|secret|sapisid|imagebytes|bytes|base64|dataurl|imagedata/.test(lk) || lk === 'at') {
       out[key] = typeof v === 'string' ? `[ẩn ${v.length} ký tự]` : '[ẩn]';
     } else if (typeof v === 'string' && v.length > 900) {
-      out[key] = v.slice(0, 360) + `… [cắt ${v.length} ký tự]`;
+      out[key] = bgRedactText(v.slice(0, 360)) + `… [cắt ${v.length} ký tự]`;
     } else if (v && typeof v === 'object') {
       out[key] = bgRedactValue(v);
     } else {
@@ -166,7 +175,8 @@ function bgCompactBody(body) {
   try {
     return JSON.stringify(bgRedactValue(JSON.parse(body)), null, 2).slice(0, 16000);
   } catch (e) {
-    return body.length > 5000 ? body.slice(0, 5000) + `… [cắt ${body.length} ký tự]` : body;
+    const safe = bgRedactText(body);
+    return safe.length > 5000 ? safe.slice(0, 5000) + `… [cắt ${safe.length} ký tự]` : safe;
   }
 }
 
@@ -224,7 +234,8 @@ function cdpCompactBody(body) {
   try {
     return JSON.stringify(bgRedactValue(JSON.parse(body)), null, 2).slice(0, 24000);
   } catch (e) {
-    return body.length > 8000 ? body.slice(0, 8000) + `… [cắt ${body.length} ký tự]` : body;
+    const safe = bgRedactText(body);
+    return safe.length > 8000 ? safe.slice(0, 8000) + `… [cắt ${safe.length} ký tự]` : safe;
   }
 }
 
